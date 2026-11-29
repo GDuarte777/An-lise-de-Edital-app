@@ -49,6 +49,56 @@ let clearAllInFlight = false;
 
 // ─────────────────────────── normalização ───────────────────────────
 
+/**
+ * Remove o prefixo automático "Análise" ("Análise - ", "Análise: ", "Análise de Edital - ",
+ * "Análise ") do início do nome dos editais, preservando o conteúdo útil.
+ */
+export function limparPrefixoAnaliseTitulo(titulo?: string | null): string {
+  let clean = String(titulo || "").trim();
+  if (!clean) return "";
+
+  // Títulos puramente genéricos sem conteúdo real viram "" para acionar o fallback do edital
+  if (/^an[áa]lise(?:\s+(?:de\s+edital|do\s+edital|edital|s\/n|preg[ãa]o\s+s\/n))?$/i.test(clean)) {
+    return "";
+  }
+
+  // Remove prefixos repetitivos "Análise - ", "Análise: ", "Análise de Edital - ", "Análise "
+  const prefixoRegex = /^an[áa]lise(?:\s+(?:de|do)\s+edital|\s+edital)?\s*(?:[-–—:|]\s*|\s+)/i;
+  while (prefixoRegex.test(clean)) {
+    const proximo = clean.replace(prefixoRegex, "").trim();
+    if (!proximo || proximo === clean) break;
+    clean = proximo;
+  }
+
+  if (/^(?:s\/n|de\s+edital|edital)$/i.test(clean)) return "";
+  return clean;
+}
+
+/**
+ * Gera um título limpo (sem "Análise" na frente) a partir dos metadados do edital.
+ */
+export function gerarTituloLimpoEdital(
+  analysis?: EditalAnalysis | null,
+  fallbackFileName?: string | null
+): string {
+  const desc = limparPrefixoAnaliseTitulo(analysis?.descricaoProduto);
+  if (desc) {
+    return desc.length > 60 ? `${desc.slice(0, 60).trimEnd()}...` : desc;
+  }
+
+  const ic: any = analysis?.identificacaoCertame || {};
+  const num = String(ic.numeroEdital || ic.numeroLicitacao || ic.identificacaoNumerica || "").trim();
+  const orgao = String(ic.orgaoComprador || "").trim();
+  if (num && orgao) return `${num} - ${orgao}`;
+  if (orgao) return orgao;
+  if (num) return num;
+
+  const arquivoLimpo = String(fallbackFileName || "").replace(/\.[^/.]+$/, "").trim();
+  if (arquivoLimpo) return arquivoLimpo;
+
+  return "Edital sem título";
+}
+
 export function normalizeEditalHistoryItem(raw: any): EditalHistoryItem | null {
   if (!raw || typeof raw !== "object") return null;
 
@@ -59,13 +109,8 @@ export function normalizeEditalHistoryItem(raw: any): EditalHistoryItem | null {
   if (!analysis) return null;
 
   const id = String(raw.id || generateUUID());
-  const title =
-    raw.title ||
-    (analysis.descricaoProduto
-      ? `Análise - ${String(analysis.descricaoProduto).slice(0, 50)}...`
-      : "") ||
-    analysis.identificacaoCertame?.orgaoComprador ||
-    "Análise de Edital";
+  const titleLimpo = limparPrefixoAnaliseTitulo(raw.title);
+  const title = titleLimpo || gerarTituloLimpoEdital(analysis);
   const date = raw.date || raw.updated_at || "";
 
   return { id, title, date, analysis };
@@ -193,9 +238,22 @@ function compactItemForCache(item: EditalHistoryItem, minimal = false): EditalHi
 function readCache(): EditalHistoryItem[] {
   try {
     const tombstones = getAllTombstones();
-    return normalizeList(JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]")).filter(
+    const rawList = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    const normalized = normalizeList(rawList).filter(
       (item) => !tombstones.has(item.id) && !deletingIdsInFlight.has(item.id)
     );
+    // Se algum registro legado ainda tinha "Análise" salvo no localStorage,
+    // persiste a lista já limpa imediatamente.
+    if (
+      Array.isArray(rawList) &&
+      normalized.some((item) => {
+        const orig = rawList.find((r: any) => String(r?.id) === item.id);
+        return orig && typeof orig.title === "string" && orig.title !== item.title;
+      })
+    ) {
+      writeCache(normalized);
+    }
+    return normalized;
   } catch {
     return [];
   }
@@ -344,13 +402,10 @@ export async function addEditalToHistory(
   analysis: EditalAnalysis,
   title?: string
 ): Promise<EditalHistoryItem> {
+  const tituloLimpo = limparPrefixoAnaliseTitulo(title) || gerarTituloLimpoEdital(analysis);
   const item: EditalHistoryItem = {
     id: generateUUID(),
-    title:
-      title ||
-      (analysis.descricaoProduto
-        ? `Análise - ${analysis.descricaoProduto.slice(0, 50)}...`
-        : "Análise de Edital"),
+    title: tituloLimpo,
     date: new Date().toLocaleString("pt-BR"),
     analysis,
   };
@@ -384,9 +439,13 @@ export async function updateEditalInHistory(
   if (!existing) {
     return addEditalToHistory(analysis, title);
   }
+  const tituloAtualizado =
+    title !== undefined
+      ? limparPrefixoAnaliseTitulo(title) || existing.title
+      : existing.title;
   const updated: EditalHistoryItem = {
     ...existing,
-    title: title || existing.title,
+    title: tituloAtualizado,
     analysis,
   };
   markPendingSync(updated.id);
@@ -400,6 +459,46 @@ export async function updateEditalInHistory(
     })
     .catch(() => {});
   return updated;
+}
+
+export async function renameEditalInHistory(
+  id: string,
+  newTitle: string
+): Promise<EditalHistoryActionResult> {
+  const strId = String(id || "").trim();
+  const cleanTitle = String(newTitle || "").trim();
+  if (!strId) return { ok: false, error: "Edital inválido." };
+  if (!cleanTitle) return { ok: false, error: "Informe um nome válido para o edital." };
+  if (getAllTombstones().has(strId) || deletingIdsInFlight.has(strId)) {
+    return { ok: false, error: "Este edital já foi excluído." };
+  }
+
+  const existing = snapshot.find((h) => h.id === strId);
+  if (!existing) {
+    return { ok: false, error: "Edital não encontrado no histórico." };
+  }
+
+  const updated: EditalHistoryItem = {
+    ...existing,
+    title: cleanTitle,
+  };
+
+  markPendingSync(updated.id);
+  commit(
+    snapshot.map((h) => (h.id === strId ? updated : h)),
+    { force: true }
+  );
+
+  try {
+    const res = await saveEditalToSupabase(updated);
+    if (res?.success) {
+      clearPendingSync(updated.id);
+    }
+    return { ok: true };
+  } catch {
+    // Mantém renomeado localmente e marcado na fila pendente para sincronizar depois
+    return { ok: true };
+  }
 }
 
 export async function removeEditalFromHistory(id: string): Promise<EditalHistoryActionResult> {

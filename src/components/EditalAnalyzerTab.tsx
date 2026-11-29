@@ -15,7 +15,7 @@ import {
   Sparkles, RefreshCw, ChevronRight, FileCode, CheckSquare, Edit3, Settings, ClipboardPaste, 
   Coins, HelpCircle, HardDriveDownload, MonitorCheck, Save, Send, Database, FileSpreadsheet, Eye,
   Trash2, ShieldCheck, ShieldAlert, Award, TrendingUp, Landmark, MapPin, Gauge, Plus, X,
-  LayoutGrid, List, Search, Check, Calendar, CalendarCheck, CalendarX, ExternalLink, Globe, Building2, MessageSquare, Calculator
+  LayoutGrid, List, Search, Check, Calendar, CalendarCheck, CalendarX, ExternalLink, Globe, Building2, MessageSquare, Calculator, Pencil
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -56,13 +56,17 @@ import {
   useEditalHistory,
   addEditalToHistory,
   updateEditalInHistory,
+  renameEditalInHistory,
   removeEditalFromHistory,
-  clearEditalHistory
+  clearEditalHistory,
+  gerarTituloLimpoEdital,
+  type EditalHistoryItem,
 } from "../utils/editalHistory";
 import {
   DossieNavigationIntent,
   rotuloDisputaResumido,
 } from "../utils/disputaDossie";
+import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
 import DossieExecutivoView from "./DossieExecutivoView";
 import confetti from "canvas-confetti";
 import { getActiveAiConfig, apiFetch, prepareAttachmentsForServer, validateApiKeyFormat, formatAiError, readJsonResponse, readJsonResponseSafe } from "../utils/aiClientHelper";
@@ -604,27 +608,7 @@ export default function EditalAnalyzerTab({
     overrides?: { dataHoraDisputa?: string; linkPNCP?: string }
   ): DisputaRow => {
     const iden: any = editalObj.identificacaoCertame || {};
-    const fin: any = editalObj.viabilidadeFinanceira || {};
-    const rawValStr = String(fin.valorEstimado || fin.valorEstimadoTotal || "");
-
-    const dinheiroRegex = /([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2}))/;
-    const paraNumero = (t: string) => parseFloat(t.replace(/\./g, "").replace(",", "."));
-    const ruido = /(multa|penalidade|san[çc][ãa]o|garantia|cau[çc][ãa]o|faturamento|patrim[ôo]nio|capital social)[^0-9]{0,40}([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2}))/gi;
-    const valoresRuido = new Set<number>();
-    for (const m of rawValStr.matchAll(ruido)) valoresRuido.add(paraNumero(m[2]));
-
-    const qualificadoRegex = /(valor\s+(?:total|global|estimado\s+total)|total\s+estimado|valor\s+estimado\s+da\s+contrata[çc][ãa]o)[^0-9]{0,40}([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2}))/i;
-    const qualificado = rawValStr.match(qualificadoRegex);
-
-    const todosValores = (rawValStr.match(new RegExp(dinheiroRegex, "g")) || [])
-      .map(paraNumero)
-      .filter(v => !isNaN(v) && v > 0 && !valoresRuido.has(v));
-
-    const numVal = qualificado
-      ? paraNumero(qualificado[2])
-      : todosValores.length > 0
-        ? Math.max(...todosValores)
-        : (typeof fin.valorEstimado === "number" ? fin.valorEstimado : 0);
+    const numVal = extrairValorEstimadoDoEdital(editalObj);
 
     const dataNormalizada =
       overrides?.dataHoraDisputa !== undefined
@@ -1419,6 +1403,96 @@ export default function EditalAnalyzerTab({
   const [deletingHistoryId, setDeletingHistoryId] = useState<string | null>(null);
   const [clearingHistory, setClearingHistory] = useState(false);
   const [historyActionError, setHistoryActionError] = useState<string | null>(null);
+  const [editingHistoryId, setEditingHistoryId] = useState<string | null>(null);
+  const [editingHistoryTitle, setEditingHistoryTitle] = useState<string>("");
+  const [savingRenameId, setSavingRenameId] = useState<string | null>(null);
+  const [editingActiveTitle, setEditingActiveTitle] = useState(false);
+  const [activeTitleDraft, setActiveTitleDraft] = useState("");
+  const [savingActiveTitle, setSavingActiveTitle] = useState(false);
+
+  const activeHistoryItem: EditalHistoryItem | undefined = activeEdital
+    ? history.find((item) => {
+        if ((activeEdital as any).id && item.id === (activeEdital as any).id) return true;
+        const activeLink = String(
+          activeEdital.identificacaoCertame?.linkPNCP || activeEdital.linkPNCP || ""
+        ).trim().toLowerCase();
+        const itemLink = String(
+          item.analysis?.identificacaoCertame?.linkPNCP || item.analysis?.linkPNCP || ""
+        ).trim().toLowerCase();
+        if (activeLink && itemLink && activeLink === itemLink) return true;
+        return Boolean(
+          activeEdital.descricaoProduto &&
+            item.analysis?.descricaoProduto === activeEdital.descricaoProduto
+        );
+      })
+    : undefined;
+
+  const activeEditalDisplayTitle =
+    activeHistoryItem?.title || gerarTituloLimpoEdital(activeEdital);
+
+  useEffect(() => {
+    setEditingActiveTitle(false);
+    setActiveTitleDraft("");
+  }, [activeEdital]);
+
+  const handleStartRenameHistory = (item: EditalHistoryItem) => {
+    setHistoryActionError(null);
+    setEditingHistoryId(item.id);
+    setEditingHistoryTitle(item.title);
+  };
+
+  const handleCancelRenameHistory = () => {
+    setEditingHistoryId(null);
+    setEditingHistoryTitle("");
+  };
+
+  const handleCommitRenameHistory = async (id: string) => {
+    const trimmed = editingHistoryTitle.trim();
+    if (!trimmed) {
+      handleCancelRenameHistory();
+      return;
+    }
+    setSavingRenameId(id);
+    setHistoryActionError(null);
+    const res = await renameEditalInHistory(id, trimmed);
+    if (!res.ok && res.error) {
+      setHistoryActionError(res.error);
+    } else {
+      setEditingHistoryId(null);
+      setEditingHistoryTitle("");
+    }
+    setSavingRenameId(null);
+  };
+
+  const handleStartRenameActive = () => {
+    setActiveTitleDraft(activeEditalDisplayTitle);
+    setEditingActiveTitle(true);
+  };
+
+  const handleCancelRenameActive = () => {
+    setEditingActiveTitle(false);
+    setActiveTitleDraft("");
+  };
+
+  const handleCommitRenameActive = async () => {
+    const trimmed = activeTitleDraft.trim();
+    if (!trimmed || !activeEdital) {
+      handleCancelRenameActive();
+      return;
+    }
+    setSavingActiveTitle(true);
+    try {
+      if (activeHistoryItem) {
+        await renameEditalInHistory(activeHistoryItem.id, trimmed);
+      } else {
+        await addEditalToHistory(activeEdital, trimmed);
+      }
+      setEditingActiveTitle(false);
+      setActiveTitleDraft("");
+    } finally {
+      setSavingActiveTitle(false);
+    }
+  };
 
   const inFlightAnalyzeRef = useRef<boolean>(false);
   const handleAnalyzeRef = useRef<
@@ -1855,9 +1929,7 @@ export default function EditalAnalyzerTab({
         // Salvar no histórico compartilhado (grava local + Supabase e avisa
         // todas as outras ferramentas na mesma hora)
         const firstFileName = filesToUse.length > 0 ? filesToUse[0].name : null;
-        const historyTitle = analysisEnriquecido.descricaoProduto
-          ? `Análise - ${analysisEnriquecido.descricaoProduto.slice(0, 45)}${analysisEnriquecido.descricaoProduto.length > 45 ? "..." : ""}`
-          : (firstFileName ? `Anexo: ${firstFileName}` : `Análise S/N`);
+        const historyTitle = gerarTituloLimpoEdital(analysisEnriquecido, firstFileName);
 
         addEditalToHistory(analysisEnriquecido, historyTitle).catch((e) => console.warn("Erro ao salvar edital no histórico:", e));
 
@@ -1868,7 +1940,7 @@ export default function EditalAnalyzerTab({
         setEditalNoCalendario(false);
 
         // Auto-sync log results dynamically to Google Sheets/Drive simulation!
-        syncAnalysisToGoogleSheets(`Análise Edital - ${(analysisResult.descricaoProduto || "").slice(0, 30)}`, analysisResult);
+        syncAnalysisToGoogleSheets(historyTitle, analysisResult);
 
         setTimeout(() => {
           const section = document.getElementById("analysis-results-section");
@@ -2400,74 +2472,148 @@ export default function EditalAnalyzerTab({
                 <div className="space-y-2 max-h-[170px] overflow-y-auto pr-1">
                   {history.map((item) => {
                     const isSelected = Boolean(
-                      activeEdital &&
-                        ((activeEdital as any).id === item.id ||
-                          activeEdital.descricaoProduto === item.analysis.descricaoProduto)
+                      activeHistoryItem
+                        ? activeHistoryItem.id === item.id
+                        : activeEdital &&
+                            ((activeEdital as any).id === item.id ||
+                              activeEdital.descricaoProduto === item.analysis.descricaoProduto)
                     );
                     const isDeleting = deletingHistoryId === item.id;
+                    const isEditing = editingHistoryId === item.id;
+                    const isSavingRename = savingRenameId === item.id;
                     return (
                       <div
                         key={item.id}
-                        className={`flex items-center justify-between p-2.5 rounded-lg border text-[11px] transition duration-150 ${
+                        className={`flex items-center justify-between gap-1.5 p-2.5 rounded-lg border text-[11px] transition duration-150 ${
                           isSelected
                             ? "bg-accent border-ring text-foreground shadow-xs"
                             : "bg-muted/50 border-border hover:border-ring/50 text-foreground/80 hover:text-foreground"
                         }`}
                       >
-                        <button
-                          onClick={() => {
-                            setActiveEdital(item.analysis);
-                            setOriginalEdital(item.analysis);
-                            setIsRefined(false);
-                            if (item.analysis.rawText) {
-                              if (item.analysis.rawText.startsWith("Arquivo: ") || item.analysis.rawText.startsWith("Anexos")) {
-                                setTextInput("");
-                              } else {
-                                setTextInput(item.analysis.rawText);
-                              }
-                            }
-                          }}
-                          className="flex-1 text-left truncate mr-2 font-medium cursor-pointer animate-fade-in"
-                          title="Clique para carregar esta análise"
-                        >
-                          <div className="font-semibold truncate leading-tight">{item.title}</div>
-                          <div className="text-[9px] text-muted-foreground flex items-center gap-1 mt-1 font-mono">
-                            <Clock className="w-2.5 h-2.5 shrink-0" />
-                            {item.date}
+                        {isEditing ? (
+                          <div
+                            className="flex items-center gap-1 flex-1 min-w-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <Input
+                              autoFocus
+                              value={editingHistoryTitle}
+                              onChange={(e) => setEditingHistoryTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleCommitRenameHistory(item.id);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  handleCancelRenameHistory();
+                                }
+                              }}
+                              aria-label="Editar nome do edital"
+                              className="h-7 text-[11px] px-2 bg-card"
+                              disabled={isSavingRename}
+                            />
+                            <button
+                              type="button"
+                              disabled={isSavingRename}
+                              onClick={() => handleCommitRenameHistory(item.id)}
+                              className="p-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              title="Salvar nome"
+                              aria-label="Salvar nome do edital"
+                            >
+                              {isSavingRename ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingRename}
+                              onClick={handleCancelRenameHistory}
+                              className="p-1 rounded border border-border bg-card text-muted-foreground hover:text-foreground transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              title="Cancelar edição"
+                              aria-label="Cancelar edição do nome"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
                           </div>
-                        </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveEdital(item.analysis);
+                                setOriginalEdital(item.analysis);
+                                setIsRefined(false);
+                                if (item.analysis.rawText) {
+                                  if (item.analysis.rawText.startsWith("Arquivo: ") || item.analysis.rawText.startsWith("Anexos")) {
+                                    setTextInput("");
+                                  } else {
+                                    setTextInput(item.analysis.rawText);
+                                  }
+                                }
+                              }}
+                              className="flex-1 text-left truncate mr-1 font-medium cursor-pointer animate-fade-in min-w-0"
+                              title="Clique para carregar este edital"
+                            >
+                              <div className="font-semibold truncate leading-tight">{item.title}</div>
+                              <div className="text-[9px] text-muted-foreground flex items-center gap-1 mt-1 font-mono">
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                                {item.date}
+                              </div>
+                            </button>
 
-                        <button
-                          disabled={isDeleting || clearingHistory}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            setDeletingHistoryId(item.id);
-                            setHistoryActionError(null);
-                            if (isSelected) {
-                              setActiveEdital(null);
-                              setTextInput("");
-                              setAttachedFiles([]);
-                              try {
-                                localStorage.removeItem("aip_active_edital");
-                              } catch {
-                                // ignore
-                              }
-                            }
-                            const res = await removeEditalFromHistory(item.id);
-                            if (!res.ok && res.error) {
-                              setHistoryActionError(res.error);
-                            }
-                            setDeletingHistoryId((curr) => (curr === item.id ? null : curr));
-                          }}
-                          className="text-muted-foreground hover:text-destructive p-1 bg-card hover:bg-destructive/10 rounded transition-colors cursor-pointer shrink-0 ml-1 border border-border hover:border-destructive/30 disabled:opacity-50"
-                          title="Apagar análise do histórico"
-                        >
-                          {isDeleting ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isDeleting || clearingHistory}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleStartRenameHistory(item);
+                                }}
+                                className="text-muted-foreground hover:text-primary p-1 bg-card hover:bg-primary/10 rounded transition-colors cursor-pointer shrink-0 border border-border hover:border-primary/30 disabled:opacity-50"
+                                title="Renomear edital"
+                                aria-label={`Renomear ${item.title}`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isDeleting || clearingHistory}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  setDeletingHistoryId(item.id);
+                                  setHistoryActionError(null);
+                                  if (isSelected) {
+                                    setActiveEdital(null);
+                                    setTextInput("");
+                                    setAttachedFiles([]);
+                                    try {
+                                      localStorage.removeItem("aip_active_edital");
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                  const res = await removeEditalFromHistory(item.id);
+                                  if (!res.ok && res.error) {
+                                    setHistoryActionError(res.error);
+                                  }
+                                  setDeletingHistoryId((curr) => (curr === item.id ? null : curr));
+                                }}
+                                className="text-muted-foreground hover:text-destructive p-1 bg-card hover:bg-destructive/10 rounded transition-colors cursor-pointer shrink-0 border border-border hover:border-destructive/30 disabled:opacity-50"
+                                title="Apagar edital do histórico"
+                                aria-label={`Apagar ${item.title}`}
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </div>
                     );
                   })}
@@ -2494,6 +2640,75 @@ export default function EditalAnalyzerTab({
 
           {/* Barra de Fluxo Rápido e Agendamento no Calendário */}
           <Card className="p-3.5 border-primary/30 bg-accent/40 flex flex-col gap-3">
+            {/* Nome editável do Edital aberto */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+              {editingActiveTitle ? (
+                <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                  <Input
+                    autoFocus
+                    value={activeTitleDraft}
+                    onChange={(e) => setActiveTitleDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleCommitRenameActive();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        handleCancelRenameActive();
+                      }
+                    }}
+                    aria-label="Editar nome do edital aberto"
+                    placeholder="Digite o nome do edital..."
+                    className="h-8 text-xs font-semibold bg-card flex-1 min-w-[180px]"
+                    disabled={savingActiveTitle}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={savingActiveTitle}
+                    onClick={handleCommitRenameActive}
+                    className="h-8 px-2.5 text-xs gap-1 cursor-pointer"
+                  >
+                    {savingActiveTitle ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Salvar</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={savingActiveTitle}
+                    onClick={handleCancelRenameActive}
+                    className="h-8 px-2 text-xs cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <FileText className="w-4 h-4 text-primary shrink-0" />
+                  <h3
+                    className="text-sm font-bold text-foreground truncate"
+                    title={activeEditalDisplayTitle}
+                  >
+                    {activeEditalDisplayTitle}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={handleStartRenameActive}
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-semibold text-muted-foreground hover:border-primary/40 hover:text-primary transition-colors cursor-pointer shrink-0"
+                    title="Editar nome deste edital"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Renomear</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="p-2 rounded-lg bg-primary text-primary-foreground shrink-0">

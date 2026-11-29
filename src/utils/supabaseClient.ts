@@ -137,9 +137,9 @@ export async function syncEditalToSupabase(analysisData: any): Promise<{ success
     const record = {
       id: analysisData.id || Date.now().toString(),
       user_id: user.id,
-      title: analysisData.descricaoProduto 
-        ? `Análise - ${analysisData.descricaoProduto.slice(0, 45)}${analysisData.descricaoProduto.length > 45 ? "..." : ""}` 
-        : `Análise Pregão S/N`,
+      title: analysisData.descricaoProduto
+        ? `${String(analysisData.descricaoProduto).trim().slice(0, 60)}${String(analysisData.descricaoProduto).trim().length > 60 ? "..." : ""}`
+        : analysisData.identificacaoCertame?.orgaoComprador || "Edital sem título",
       date: new Date().toLocaleString("pt-BR"),
       analysis: analysisData,
       updated_at: new Date().toISOString()

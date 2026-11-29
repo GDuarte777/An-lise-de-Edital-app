@@ -82,6 +82,104 @@ export function formatarMoedaBR(valor: number): string {
   })}`;
 }
 
+function extrairValorMonetarioDeTexto(rawVal: string | number | undefined): number {
+  if (typeof rawVal === "number") return Number.isFinite(rawVal) && rawVal > 0 ? rawVal : 0;
+  const rawValStr = String(rawVal || "").trim();
+  if (!rawValStr) return 0;
+  if (/^(?:n[ãa]o\s+(?:especificad|identificad|informad|consta|divulgad)|or[çc]amento\s+(?:sigiloso|n[ãa]o))/i.test(rawValStr)) {
+    return 0;
+  }
+
+  const paraNumero = (t: string) => parseFloat(t.replace(/\./g, "").replace(",", "."));
+  const dinheiroBrRegex = /([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}|[0-9]+,[0-9]{2})/;
+
+  // Descarta valores citados como multa, garantia, capital social etc.
+  const ruidoRegex = /(multa|penalidade|san[çc][ãa]o|garantia|cau[çc][ãa]o|faturamento|patrim[ôo]nio|capital social)[^0-9]{0,40}([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}|[0-9]+,[0-9]{2})/gi;
+  const valoresRuido = new Set<number>();
+  for (const m of rawValStr.matchAll(ruidoRegex)) {
+    const n = paraNumero(m[2]);
+    if (Number.isFinite(n)) valoresRuido.add(n);
+  }
+
+  const qualificadoRegex = /(valor\s+(?:total|global|estimado\s+total)|total\s+estimado|valor\s+estimado\s+da\s+contrata[çc][ãa]o)[^0-9]{0,40}([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}|[0-9]+,[0-9]{2})/i;
+  const qualificado = rawValStr.match(qualificadoRegex);
+  if (qualificado) {
+    const n = paraNumero(qualificado[2]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+
+  const todosValores = (rawValStr.match(new RegExp(dinheiroBrRegex, "g")) || [])
+    .map(paraNumero)
+    .filter((v) => Number.isFinite(v) && v > 0 && !valoresRuido.has(v));
+  if (todosValores.length > 0) {
+    return Math.max(...todosValores);
+  }
+
+  // Aceita também inteiros com separador de milhar explícito (ex: "R$ 150.000")
+  const milharSemCentavos = rawValStr.match(/R\$\s*([0-9]{1,3}(?:\.[0-9]{3})+)(?!\s*,)/i);
+  if (milharSemCentavos) {
+    const n = parseFloat(milharSemCentavos[1].replace(/\./g, ""));
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+
+  const fallback = parseValorMonetario(rawValStr);
+  return fallback > 0 && !valoresRuido.has(fallback) ? fallback : 0;
+}
+
+/**
+ * Extrai o Valor Global Estimado oficial do edital seguindo a mesma regra do
+ * Dossiê Executivo: primeiro valor explícito no Dossiê editado, depois
+ * viabilidadeFinanceira.valorEstimado, depois valorTotalEstimado oficial do PNCP
+ * e, por fim, a soma (quantidade × valor unitário) de todos os itens mapeados.
+ */
+export function extrairValorEstimadoDoEdital(edital: EditalAnalysis | null | undefined): number {
+  if (!edital || typeof edital !== "object") return 0;
+
+  // 1. Se o usuário ou a geração já salvou "Valor Global Estimado" no Dossiê Executivo
+  const dadosDossie = edital.dossieExecutivo?.dadosOficiais;
+  if (Array.isArray(dadosDossie)) {
+    const linhaValor = dadosDossie.find((d) =>
+      /valor\s+(?:global|total|estimado)/i.test(String(d?.parametro || ""))
+    );
+    if (linhaValor?.regra) {
+      const vDossie = extrairValorMonetarioDeTexto(linhaValor.regra);
+      if (vDossie > 0) return vDossie;
+    }
+  }
+
+  // 2. Viabilidade financeira do edital
+  const fin: any = edital.viabilidadeFinanceira || {};
+  const vFin =
+    extrairValorMonetarioDeTexto(fin.valorEstimado) ||
+    extrairValorMonetarioDeTexto(fin.valorEstimadoTotal);
+  if (vFin > 0) return vFin;
+
+  // 3. Valor total estimado oficial vindo da API do PNCP
+  const pncpVal = Number((edital as any).dadosOficiaisPNCP?.valorTotalEstimado) || 0;
+  if (pncpVal > 0) return pncpVal;
+
+  // 4. Soma global dos itens mapeados (mesmo cálculo de construirDossieExecutivo)
+  const itens = Array.isArray(edital.itensEdital)
+    ? edital.itensEdital
+    : Array.isArray((edital as any).itens)
+      ? (edital as any).itens
+      : [];
+  let somaGlobalItens = 0;
+  for (const it of itens) {
+    const qtd = Number(it?.quantidade) || 0;
+    const unit = parseValorMonetario(it?.valorEstimado ?? it?.valorUnitarioEstimado);
+    if (qtd > 0 && unit > 0) {
+      somaGlobalItens += qtd * unit;
+    } else if (unit > 0) {
+      somaGlobalItens += unit;
+    }
+  }
+  if (somaGlobalItens > 0) return Number(somaGlobalItens.toFixed(2));
+
+  // 5. Campo legado direto na raiz
+  return extrairValorMonetarioDeTexto((edital as any).valorEstimado);
+}
+
 function extrairUasgEdital(edital: EditalAnalysis): string {
   const ic: any = edital.identificacaoCertame || {};
   const candidato =

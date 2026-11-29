@@ -34,6 +34,8 @@ import {
 import { baixarIcsDeDisputas, contarDisputasExportaveis } from "../utils/icsExport";
 import { useEditalHistory } from "../utils/editalHistory";
 import { extrairNumeroEdital } from "../utils/identificacaoEdital";
+import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
+import { encontrarEditalDaDisputa } from "../utils/disputaDossie";
 import DisputaDateTag from "./DisputaDateTag";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -484,9 +486,7 @@ export default function CalendarTab({
       }
     }
 
-    const rawValStr = String(fin.valorEstimado || fin.valorEstimadoTotal || firstItem?.valorEstimado || "");
-    const valMatch = rawValStr.match(/([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2}))/);
-    const valorEstimadoNum = valMatch ? parseFloat(valMatch[1].replace(/\./g, "").replace(",", ".")) : 0;
+    const valorEstimadoNum = extrairValorEstimadoDoEdital(editalObj);
 
     setFormDados(prev => ({
       ...prev,
@@ -578,6 +578,17 @@ export default function CalendarTab({
   };
 
   const selectedDayEvents = selectedDay ? (eventsByDay.get(dayKey(selectedDay)) || []) : [];
+
+  const resolverValorLicitacaoPopup = useCallback(
+    (row: DisputaRow): number => {
+      const matchDossie = encontrarEditalDaDisputa(row, editalHistory);
+      const valorDossie = matchDossie?.edital ? extrairValorEstimadoDoEdital(matchDossie.edital) : 0;
+      if (valorDossie > 0) return valorDossie;
+      const estimadoLinha = Number(row.valorEstimadoItem) || 0;
+      return estimadoLinha > 0 ? estimadoLinha : 0;
+    },
+    [editalHistory]
+  );
 
   return (
     <div className="flex flex-col gap-5 select-text font-sans text-foreground">
@@ -931,11 +942,18 @@ export default function CalendarTab({
                     <Landmark className="h-3.5 w-3.5 shrink-0" />
                     <span className="break-words">{row.dataHoraDisputa}</span>
                   </span>
-                  {(row.nossoValorAlvo > 0 || row.valorEstimadoItem > 0) && (
-                    <span className="shrink-0 font-mono text-xs font-bold text-foreground">
-                      {formatBRL(row.nossoValorAlvo > 0 ? row.nossoValorAlvo : row.valorEstimadoItem)}
-                    </span>
-                  )}
+                  {(() => {
+                    const valorLicitacao = resolverValorLicitacaoPopup(row);
+                    if (valorLicitacao <= 0) return null;
+                    return (
+                      <span
+                        className="shrink-0 font-mono text-xs font-bold text-foreground"
+                        title="Valor estimado oficial da licitação"
+                      >
+                        {formatBRL(valorLicitacao)}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 {row.observacoes && (

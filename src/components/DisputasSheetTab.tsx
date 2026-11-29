@@ -12,6 +12,7 @@ import { abrirChatDaDisputa } from "../utils/chatDisputa";
 import { valorDoCartao } from "../utils/disputaCartao";
 import { getContrastTextColor } from "../utils/disputaDates";
 import { encontrarEditalDaDisputa } from "../utils/disputaDossie";
+import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
 import { useEditalHistory } from "../utils/editalHistory";
 import DisputaDateTag from "./DisputaDateTag";
 import CalendarTab from "./CalendarTab";
@@ -134,8 +135,9 @@ function extractEditalFields(editalObj: EditalAnalysis, fileNameFallback?: strin
   const quantidade = Number(firstItem?.quantidade) || 0;
   const unidadeMedida = firstItem?.unidade || "";
 
+  const valorExtraidoUnificado = extrairValorEstimadoDoEdital(editalObj);
   const rawValEstimado = fin.valorEstimado || fin.valorEstimadoTotal || firstItem?.valorEstimado || firstItem?.valorUnitarioEstimado || editalAny.valorEstimado || 0;
-  const valorEstimadoItem = parseBRLNumber(rawValEstimado);
+  const valorEstimadoItem = valorExtraidoUnificado > 0 ? valorExtraidoUnificado : parseBRLNumber(rawValEstimado);
 
   const nossoValorAlvo = fin.nossoValorSugerido ? parseBRLNumber(fin.nossoValorSugerido) : (valorEstimadoItem > 0 ? Number((valorEstimadoItem * 0.90).toFixed(2)) : 0);
   const valorMinimoPiso = fin.precoPisoMinimo ? parseBRLNumber(fin.precoPisoMinimo) : (valorEstimadoItem > 0 ? Number((valorEstimadoItem * 0.82).toFixed(2)) : 0);

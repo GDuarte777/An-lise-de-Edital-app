@@ -16,9 +16,12 @@ import {
   getEditalHistory,
   refreshEditalHistory,
   addEditalToHistory,
+  renameEditalInHistory,
   removeEditalFromHistory,
   clearEditalHistory,
   resetEditalHistory,
+  limparPrefixoAnaliseTitulo,
+  gerarTituloLimpoEdital,
 } from "./editalHistory";
 
 const makeRow = (id: string, title = `Análise ${id}`) => ({
@@ -158,5 +161,65 @@ describe("editalHistory — exclusão e sincronização sem ressurreição", () 
     const stored = JSON.parse(localStorage.getItem("aip_edital_history") || "[]");
     expect(stored).toHaveLength(1);
     expect(stored[0].analysis.rawText).toBeUndefined();
+  });
+
+  it("remove o prefixo Análise tanto de editais já salvos quanto de novos editais", async () => {
+    expect(limparPrefixoAnaliseTitulo("Análise - Aquisição de notebooks")).toBe("Aquisição de notebooks");
+    expect(limparPrefixoAnaliseTitulo("Analise: Pregão 45/2026")).toBe("Pregão 45/2026");
+    expect(limparPrefixoAnaliseTitulo("Análise de Edital - Prefeitura de Curitiba")).toBe("Prefeitura de Curitiba");
+    expect(limparPrefixoAnaliseTitulo("Análise de Edital")).toBe("");
+    expect(limparPrefixoAnaliseTitulo("Análise S/N")).toBe("");
+
+    const legado = makeRow("edital-legado", "Análise - Compra de cadeiras ergonômicas");
+    mocks.fetchEditaisFromSupabase.mockResolvedValueOnce({ ok: true, rows: [legado] });
+    await refreshEditalHistory();
+    expect(getEditalHistory()[0].title).toBe("Compra de cadeiras ergonômicas");
+
+    mocks.generateUUID.mockReturnValueOnce("edital-novo-1");
+    const novo = await addEditalToHistory(
+      {
+        ...makeRow("edital-novo-1").analysis,
+        descricaoProduto: "Fornecimento de computadores desktop",
+      } as any
+    );
+    expect(novo.title).toBe("Fornecimento de computadores desktop");
+    expect(novo.title).not.toMatch(/^an[áa]lise/i);
+
+    expect(
+      gerarTituloLimpoEdital(
+        {
+          descricaoProduto: "",
+          identificacaoCertame: {
+            orgaoComprador: "Prefeitura de Campinas",
+            modalidade: "Pregão Eletrônico",
+            identificacaoNumerica: "PE 12/2026",
+            dataHoraSessao: "",
+          },
+        } as any
+      )
+    ).toBe("PE 12/2026 - Prefeitura de Campinas");
+  });
+
+  it("permite renomear um edital do histórico e persiste no cache e no Supabase", async () => {
+    const row = makeRow("edital-rename-1", "Análise - Nome Antigo");
+    mocks.fetchEditaisFromSupabase.mockResolvedValueOnce({ ok: true, rows: [row] });
+    await refreshEditalHistory();
+    expect(getEditalHistory()[0].title).toBe("Nome Antigo");
+
+    const vazio = await renameEditalInHistory("edital-rename-1", "   ");
+    expect(vazio.ok).toBe(false);
+    expect(getEditalHistory()[0].title).toBe("Nome Antigo");
+
+    const res = await renameEditalInHistory("edital-rename-1", "Pregão 77/2026 - Curitiba");
+    expect(res.ok).toBe(true);
+    expect(getEditalHistory()[0].title).toBe("Pregão 77/2026 - Curitiba");
+    expect(mocks.saveEditalToSupabase).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "edital-rename-1",
+        title: "Pregão 77/2026 - Curitiba",
+      })
+    );
+    const stored = JSON.parse(localStorage.getItem("aip_edital_history") || "[]");
+    expect(stored[0].title).toBe("Pregão 77/2026 - Curitiba");
   });
 });

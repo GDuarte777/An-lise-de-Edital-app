@@ -301,4 +301,23 @@ describe("CalendarTab — disputa existente", () => {
       expect(banco.salvas.some((s) => s.id === "pendente-local-1")).toBe(true);
     });
   });
+
+  it("exibe no card popup do calendário o valor estimado oficial da licitação, e nunca o nossoValorAlvo menor", async () => {
+    banco.linhas = [
+      {
+        ...existente,
+        id: "disp-valor-correto",
+        valorEstimadoItem: 15920.08,
+        nossoValorAlvo: 14328.07,
+      },
+    ];
+    render(<CalendarTab />);
+
+    fireEvent.click(await screen.findByTitle(/Ver disputas deste dia/i));
+    const diaDialogo = await screen.findByRole("dialog");
+
+    expect(within(diaDialogo).getByText(/15\.920,08/)).toBeDefined();
+    expect(within(diaDialogo).queryByText(/14\.328,07/)).toBeNull();
+  });
 });
+
