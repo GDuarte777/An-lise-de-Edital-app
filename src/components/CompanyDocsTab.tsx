@@ -19,6 +19,18 @@ import {
   validarFormularioCertidao,
   previaVencimento,
   ErrosFormularioCertidao,
+  ehIdCertidaoFicticiaLegada,
+  sanitizarCertidao,
+  salvarCertidoesNoCacheLocal,
+  mesclarCertidoesBancoELocal,
+  carregarTodosArquivosCertidoesDoIndexedDB,
+  salvarArquivoCertidaoNoIndexedDB,
+  removerArquivoCertidaoDoIndexedDB,
+  obterArquivoCertidaoEmMemoria,
+  marcarCertidaoExcluida,
+  limparCertidaoExcluida,
+  lerCertidoesExcluidas,
+  formatarDataCertidaoSegura,
 } from "../utils/certidoes";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -303,59 +315,54 @@ interface CompanyDocsTabProps {
 export default function CompanyDocsTab({ companyData, setCompanyData, activeEdital }: CompanyDocsTabProps) {
   const [certs, setCerts] = useState<Certificate[]>(() => {
     const saved = localStorage.getItem("aip_certificates");
+    const excluidas = lerCertidoesExcluidas();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        // Clean out any old fictional items, old contrato-social, and deleted outra-certidao
-        const cleaned = parsed.filter((c: any) => 
-          !c.id.startsWith("cert-") && 
-          c.id !== "contrato-social" && 
-          c.id !== "outra-certidao"
-        );
-        
-        // Preserve the saved order in cleaned list
-        const standardIdsInCleaned = new Set<string>();
-        const orderedCerts: Certificate[] = [];
+        if (Array.isArray(parsed)) {
+          // Remove apenas os 5 placeholders fictícios antigos (cert-1, cert-2, cert-3,
+          // contrato-social, outra-certidao), preservando TODAS as certidões criadas
+          // pelo usuário no botão "Nova Certidão" (cert-<timestamp>, UUIDs, etc.)
+          const cleaned = parsed.filter(
+            (c: any) =>
+              c &&
+              c.id &&
+              !ehIdCertidaoFicticiaLegada(c.id) &&
+              !excluidas.has(String(c.id))
+          );
 
-        cleaned.forEach((c: any) => {
-          const standardCert = INITIAL_CERTIFICATES.find(m => m.id === c.id);
-          if (standardCert) {
-            orderedCerts.push({ ...standardCert, ...c });
-            standardIdsInCleaned.add(c.id);
-          } else {
-            // Keep custom certificates
-            orderedCerts.push(c);
+          const standardIdsInCleaned = new Set<string>();
+          const orderedCerts: Certificate[] = [];
+
+          cleaned.forEach((c: any) => {
+            const standardCert = INITIAL_CERTIFICATES.find((m) => m.id === c.id);
+            if (standardCert) {
+              orderedCerts.push(sanitizarCertidao({ ...standardCert, ...c }, evaluateStatus));
+              standardIdsInCleaned.add(c.id);
+            } else {
+              // Preserva certidões personalizadas ("Nova Certidão")
+              orderedCerts.push(sanitizarCertidao(c, evaluateStatus));
+            }
+          });
+
+          // Adiciona certidões padrão que ainda não estavam na lista salva
+          INITIAL_CERTIFICATES.forEach((m) => {
+            if (!standardIdsInCleaned.has(m.id)) {
+              orderedCerts.push(sanitizarCertidao(m, evaluateStatus));
+            }
+          });
+
+          const isManuallyOrdered = localStorage.getItem("aip_certificates_manually_ordered") === "true";
+          if (!isManuallyOrdered) {
+            const uploaded = orderedCerts.filter((c) => !!c.fileUploaded);
+            const empty = orderedCerts.filter((c) => !c.fileUploaded);
+            return [...uploaded, ...empty];
           }
-        });
 
-        // Append any missing standard certificates that were not in the saved list yet
-        INITIAL_CERTIFICATES.forEach(m => {
-          if (!standardIdsInCleaned.has(m.id)) {
-            orderedCerts.push(m);
-          }
-        });
-
-        // RE-EVALUATE AND DYNAMICALLY UPDATE EXPIRED STATUSES OF STORED CERTS IN REAL TIME ACCORDING TO ACTUAL TODAY'S DATE!
-        const evaluatedCerts = orderedCerts.map((c: any) => {
-          if (c.fileUploaded && c.expirationDate) {
-            return {
-              ...c,
-              status: evaluateStatus(c.expirationDate)
-            };
-          }
-          return c;
-        });
-
-        // Apply default sorting if not manually ordered yet
-        const isManuallyOrdered = localStorage.getItem("aip_certificates_manually_ordered") === "true";
-        if (!isManuallyOrdered) {
-          const uploaded = evaluatedCerts.filter(c => !!c.fileUploaded);
-          const empty = evaluatedCerts.filter(c => !c.fileUploaded);
-          return [...uploaded, ...empty];
+          return orderedCerts;
         }
-
-        return evaluatedCerts;
       } catch (e) {
+        console.warn("Erro ao ler cache local de certidões:", e);
         return INITIAL_CERTIFICATES;
       }
     }
@@ -495,43 +502,60 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
     loading: boolean;
   } | null>(null);
 
-  // Load from Supabase on mount and listen to realtime updates
+  // Load from IndexedDB + Supabase on mount and listen to realtime updates
   useEffect(() => {
+    let active = true;
     async function loadCerts() {
       try {
-        const dbCerts = await fetchCertificatesFromSupabase();
-        if (dbCerts && Array.isArray(dbCerts)) {
-          setCerts(prev => {
-            // Build a map of DB certs for quick lookup
-            const dbMap = new Map(dbCerts.map(d => [d.id, d]));
+        const [arquivosIdb, dbCerts] = await Promise.all([
+          carregarTodosArquivosCertidoesDoIndexedDB(),
+          fetchCertificatesFromSupabase(),
+        ]);
+        if (!active) return;
 
-            // Reupload local certs that are NOT in DB (created offline)
-            prev.forEach(local => {
-              if (!dbMap.has(local.id)) {
-                saveCertificateToSupabase(local).catch(() => {});
-              }
-            });
-
-            // Build final list: DB rows as source of truth, preserving local file data if present
-            const prevMap = new Map(prev.map(c => [c.id, c]));
-            const finalCerts = dbCerts.map(db => {
-              const local = prevMap.get(db.id);
-              return {
-                ...db,
-                // Preserve local file reference if the db doesn't have it
-                fileUploaded: db.fileUploaded !== undefined ? !!db.fileUploaded : !!local?.fileUploaded,
-                fileName: db.fileName || local?.fileName || "",
-                fileBase64: db.fileBase64 || local?.fileBase64,
-                fileMimeType: db.fileMimeType || local?.fileMimeType,
-                status: db.expirationDate ? evaluateStatus(db.expirationDate) : (db.status || "valid")
-              };
-            });
-
-            return finalCerts;
-          });
+        // Salva no IndexedDB qualquer arquivo Base64 vindo do Supabase para uso imediato e offline
+        if (Array.isArray(dbCerts)) {
+          for (const dbRow of dbCerts) {
+            if (dbRow?.id && dbRow?.fileBase64) {
+              arquivosIdb.set(String(dbRow.id), {
+                fileBase64: dbRow.fileBase64,
+                fileName: dbRow.fileName,
+                fileMimeType: dbRow.fileMimeType,
+              });
+              void salvarArquivoCertidaoNoIndexedDB(String(dbRow.id), {
+                fileBase64: dbRow.fileBase64,
+                fileName: dbRow.fileName,
+                fileMimeType: dbRow.fileMimeType,
+              });
+            }
+          }
         }
+
+        setCerts((prev) => {
+          const { merged, pendentesParaSubir } = mesclarCertidoesBancoELocal(
+            Array.isArray(dbCerts) ? dbCerts : [],
+            prev,
+            INITIAL_CERTIFICATES,
+            evaluateStatus,
+            arquivosIdb
+          );
+
+          if (pendentesParaSubir.length > 0) {
+            pendentesParaSubir.forEach((localCert) => {
+              saveCertificateToSupabase(localCert).catch(() => {});
+            });
+          }
+
+          const isManuallyOrdered = localStorage.getItem("aip_certificates_manually_ordered") === "true";
+          if (!isManuallyOrdered) {
+            const uploaded = merged.filter((c) => !!c.fileUploaded);
+            const empty = merged.filter((c) => !c.fileUploaded);
+            return [...uploaded, ...empty];
+          }
+          return merged;
+        });
       } catch (e) {
-        console.warn("Erro ao carregar certidões do Supabase:", e);
+        console.warn("Erro ao carregar certidões do Supabase/IndexedDB:", e);
       }
     }
     loadCerts();
@@ -544,14 +568,15 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
     window.addEventListener("focus", handleFocus);
 
     return () => {
+      active = false;
       unsubscribe();
       window.removeEventListener("focus", handleFocus);
     };
   }, []);
 
-  // Persistence
+  // Persistence protegida contra QuotaExceededError (grava arquivos grandes no IndexedDB)
   useEffect(() => {
-    localStorage.setItem("aip_certificates", JSON.stringify(certs));
+    salvarCertidoesNoCacheLocal(certs);
   }, [certs]);
 
   // Recalculate statuses on mount to ensure everything is perfectly in sync with the real current time
@@ -825,11 +850,15 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
   };
 
   const handleDownloadFile = (cert: Certificate) => {
-    if (!cert.fileBase64) return;
-    const mimeType = cert.fileMimeType || "application/octet-stream";
+    const base64 = cert.fileBase64 || obterArquivoCertidaoEmMemoria(cert.id)?.fileBase64;
+    if (!base64) return;
+    const mimeType =
+      cert.fileMimeType ||
+      obterArquivoCertidaoEmMemoria(cert.id)?.fileMimeType ||
+      "application/octet-stream";
     const link = document.createElement("a");
-    link.href = `data:${mimeType};base64,${cert.fileBase64}`;
-    link.download = cert.fileName || `${cert.name}.pdf`;
+    link.href = `data:${mimeType};base64,${base64}`;
+    link.download = cert.fileName || `${cert.name || "certidao"}.pdf`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1131,11 +1160,17 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
               documentMatchesRow: modalFilePayload.documentMatchesRow ?? true,
               validationFeedback: modalFilePayload.validationFeedback || "Documento analisado.",
             }
-          : {
-              documentMatchesRow: undefined,
-              validationFeedback: undefined,
-            }),
+          : {}),
       };
+
+      if (modalFilePayload?.base64) {
+        void salvarArquivoCertidaoNoIndexedDB(editingCert.id, {
+          fileBase64: modalFilePayload.base64,
+          fileName: modalFilePayload.fileName,
+          fileMimeType: modalFilePayload.fileMimeType,
+        });
+      }
+      limparCertidaoExcluida(editingCert.id);
       
       const updated = certs.map(c => 
         c.id === editingCert.id ? updatedItem : c
@@ -1147,8 +1182,9 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       saveCertificateToSupabase(updatedItem).catch(err => console.warn("Erro ao salvar edição no Supabase:", err));
     } else {
       // Add
+      const newId = `cert-${Date.now()}`;
       const newCert: Certificate = {
-        id: `cert-${Date.now()}`,
+        id: newId,
         name: formData.name,
         emissionDate: finalEmissionDate,
         expirationDate: finalExpirationDate,
@@ -1165,7 +1201,15 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
             }
           : {}),
       };
-      setCerts([newCert, ...certs]);
+      if (modalFilePayload?.base64) {
+        void salvarArquivoCertidaoNoIndexedDB(newId, {
+          fileBase64: modalFilePayload.base64,
+          fileName: modalFilePayload.fileName,
+          fileMimeType: modalFilePayload.fileMimeType,
+        });
+      }
+      limparCertidaoExcluida(newId);
+      setCerts(prev => [newCert, ...prev]);
       
       // Sync instantly
       saveCertificateToSupabase(newCert).catch(err => console.warn("Erro ao salvar nova certidão no Supabase:", err));
@@ -1230,6 +1274,8 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       "Confirmar Exclusão",
       "Tem certeza que deseja excluir esta certidão personalizada?",
       () => {
+        marcarCertidaoExcluida(id);
+        void removerArquivoCertidaoDoIndexedDB(id);
         deleteCertificateFromSupabase(id).catch(e => console.warn("Erro ao deletar certidão do Supabase:", e));
         setCerts(prev => prev.filter(c => c.id !== id));
       }
@@ -1244,6 +1290,7 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
         "Remover Anexo",
         "Deseja remover o arquivo anexo deste documento?",
         async () => {
+          void removerArquivoCertidaoDoIndexedDB(certId);
           const updatedCerts = certs.map(c => 
             c.id === certId 
               ? { 
@@ -1284,6 +1331,8 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
         "Excluir Certidão",
         "Deseja excluir esta certidão personalizada por completo?",
         async () => {
+          marcarCertidaoExcluida(certId);
+          void removerArquivoCertidaoDoIndexedDB(certId);
           try {
             const success = await deleteCertificateFromSupabase(certId);
             if (success) {
@@ -1417,8 +1466,12 @@ Retorne exclusivamente o JSON estruturado.
 
       // Simple heuristic check
       let missingCertsCount = 0;
-      activeEdital.documentosExigidos.forEach(reqDoc => {
-        const hasMatching = certs.some(c => c.name.toLowerCase().includes(reqDoc.toLowerCase()) || reqDoc.toLowerCase().includes(c.name.toLowerCase().substring(0, 15)));
+      (activeEdital.documentosExigidos || []).forEach(reqDoc => {
+        const reqLower = String(reqDoc || "").toLowerCase();
+        const hasMatching = certs.some(c => {
+          const cNameLower = String(c.name || "").toLowerCase();
+          return cNameLower.includes(reqLower) || (cNameLower && reqLower.includes(cNameLower.substring(0, 15)));
+        });
         if (!hasMatching) {
           localWarnings.push(`Não encontramos em seu portfólio de certidões equivalência clara a: "${reqDoc}".`);
           missingCertsCount++;
@@ -1439,8 +1492,10 @@ Retorne exclusivamente o JSON estruturado.
 
   // Filter certs
   const filteredCerts = certs.filter(c => {
-    const matchesSearch = c.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-      (c.notes && c.notes.toLowerCase().includes(searchQuery.toLowerCase()));
+    const queryLower = (searchQuery || "").toLowerCase();
+    const certName = String(c?.name || "").toLowerCase();
+    const certNotes = String(c?.notes || "").toLowerCase();
+    const matchesSearch = certName.includes(queryLower) || certNotes.includes(queryLower);
       
     if (!matchesSearch) return false;
     
@@ -2164,7 +2219,7 @@ Retorne exclusivamente o JSON estruturado.
                         <div className="flex items-center gap-1 text-[11px] font-mono text-muted-foreground">
                           <span className="text-muted-foreground/70">Vencimento:</span>
                           <span className={isUploaded && status === "expired" ? "text-destructive font-bold" : isUploaded && status === "expiring_soon" ? "text-warning font-semibold" : "text-foreground"}>
-                            {isAnalyzing ? "-" : !isUploaded ? "Pendente" : cert.expirationDate ? new Date(cert.expirationDate).getUTCDate() ? new Date(cert.expirationDate).getUTCDate().toString().padStart(2, '0') + '/' + (new Date(cert.expirationDate).getUTCMonth() + 1).toString().padStart(2, '0') + '/' + new Date(cert.expirationDate).getUTCFullYear() : new Date(cert.expirationDate).toLocaleDateString("pt-BR") : "Sem Vencimento"}
+                            {isAnalyzing ? "-" : !isUploaded ? "Pendente" : cert.expirationDate ? formatarDataCertidaoSegura(cert.expirationDate) : "Sem Vencimento"}
                           </span>
                         </div>
 
@@ -2372,7 +2427,7 @@ Retorne exclusivamente o JSON estruturado.
                                 status === "expired" ? "text-destructive font-bold" :
                                 status === "expiring_soon" ? "text-warning font-semibold" : "text-foreground"
                               }`}>
-                                {cert.expirationDate ? new Date(cert.expirationDate).getUTCDate() ? new Date(cert.expirationDate).getUTCDate().toString().padStart(2, '0') + '/' + (new Date(cert.expirationDate).getUTCMonth() + 1).toString().padStart(2, '0') + '/' + new Date(cert.expirationDate).getUTCFullYear() : new Date(cert.expirationDate).toLocaleDateString("pt-BR") : "Sem Venc."}
+                                {cert.expirationDate ? formatarDataCertidaoSegura(cert.expirationDate) : "Sem Venc."}
                               </span>
                             )}
                           </TableCell>

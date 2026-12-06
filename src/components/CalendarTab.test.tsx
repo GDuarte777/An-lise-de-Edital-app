@@ -319,5 +319,34 @@ describe("CalendarTab — disputa existente", () => {
     expect(within(diaDialogo).getByText(/15\.920,08/)).toBeDefined();
     expect(within(diaDialogo).queryByText(/14\.328,07/)).toBeNull();
   });
+
+  it("abre modal de confirmação na tela ao clicar em Excluir e apaga definitivamente do Calendário e do banco ao confirmar", async () => {
+    banco.linhas = [
+      {
+        ...existente,
+        id: "disputa-para-apagar",
+        orgao: "Prefeitura para Excluir",
+      },
+    ];
+    render(<CalendarTab />);
+
+    fireEvent.click(await screen.findByTitle(/Ver disputas deste dia/i));
+    const diaDialogo = await screen.findByRole("dialog");
+
+    fireEvent.click(within(diaDialogo).getByRole("button", { name: /^Excluir$/i }));
+
+    // Deve abrir o modal de confirmação na tela sem depender de window.confirm
+    expect(await screen.findByText(/Confirmar exclusão definitiva/i)).toBeDefined();
+    const btnConfirmar = await screen.findByRole("button", { name: /Sim, Excluir Definitivamente/i });
+    fireEvent.click(btnConfirmar);
+
+    await waitFor(() => {
+      expect(banco.excluidas).toContain("disputa-para-apagar");
+    });
+
+    const salvoLocal = JSON.parse(localStorage.getItem("aip_disputas_sheet") || "[]");
+    expect(salvoLocal.some((r: any) => r.id === "disputa-para-apagar")).toBe(false);
+  });
 });
+
 

@@ -204,3 +204,88 @@ describe("CompanyDocsTab — popup de criação e edição", () => {
     expect(screen.getByRole("dialog")).toBeDefined();
   });
 });
+
+describe("CompanyDocsTab — recuperação de Nova Certidão e proteção contra tela preta", () => {
+  it("preserva e exibe documentos criados no botão Nova Certidão (id cert-<timestamp>) ao recarregar a tela", async () => {
+    const docPersonalizado1 = {
+      id: "cert-1733512345678",
+      name: "Atestado Técnico Prefeitura de Salvador",
+      emissionDate: "2026-02-10",
+      expirationDate: "2027-02-10",
+      status: "valid",
+      notes: "Extraído pela IA",
+      fileUploaded: true,
+      fileName: "atestado_salvador.pdf",
+      fileBase64: "QUJDREVG",
+      fileMimeType: "application/pdf",
+    };
+    const docPersonalizado2 = {
+      id: "cert-1733519999999",
+      name: "Certidão Ambiental IBAMA",
+      emissionDate: "2026-03-01",
+      expirationDate: "2026-12-31",
+      status: "valid",
+      notes: "Regularidade ambiental",
+      fileUploaded: true,
+      fileName: "ibama.pdf",
+      fileBase64: "MTIzNDU2",
+      fileMimeType: "application/pdf",
+    };
+
+    semearCertidoes([docPersonalizado1, docPersonalizado2]);
+    renderizar();
+
+    expect((await screen.findAllByText(/Atestado Técnico Prefeitura de Salvador/i)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Certidão Ambiental IBAMA/i)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByTitle(/Baixar atestado_salvador\.pdf/i)).length).toBe(2);
+    expect((await screen.findAllByTitle(/Baixar ibama\.pdf/i)).length).toBe(2);
+  });
+
+  it("recupera documentos do Supabase mesmo quando o cache local estava vazio e nunca trava com tela preta se o localStorage estourar a cota de 5 MB", async () => {
+    // Simula localStorage vazio (ou limpo) mas banco com documentos pesados em Base64
+    const base64Pesado = "A".repeat(200_000);
+    estadoBanco.linhas = [
+      {
+        id: "cert-1733520000111",
+        name: "Balanço Patrimonial Auditado 2026",
+        emissionDate: "2026-01-01",
+        expirationDate: "2027-04-30",
+        status: "valid",
+        notes: "Balanço completo registrado na Junta Comercial",
+        fileUploaded: true,
+        fileName: "balanco_2026.pdf",
+        fileBase64: base64Pesado,
+        fileMimeType: "application/pdf",
+      },
+    ];
+
+    // Simula QuotaExceededError no localStorage quando o payload contém Base64 grande
+    const originalSetItem = Storage.prototype.setItem;
+    const spySetItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key === "aip_certificates" && value.length > 150_000) {
+        const err = new DOMException("QuotaExceededError", "QuotaExceededError");
+        throw err;
+      }
+      return originalSetItem.call(this, key, value);
+    });
+
+    try {
+      renderizar();
+
+      // A tela NÃO pode ficar preta: o documento vindo do banco deve aparecer com opção de download
+      expect((await screen.findAllByText(/Balanço Patrimonial Auditado 2026/i)).length).toBeGreaterThan(0);
+      expect((await screen.findAllByTitle(/Baixar balanco_2026\.pdf/i)).length).toBe(2);
+
+      // E os metadados leves foram salvos no localStorage sem estourar a cota
+      const salvo = JSON.parse(localStorage.getItem("aip_certificates") || "[]");
+      expect(salvo.some((c: any) => c.id === "cert-1733520000111")).toBe(true);
+    } finally {
+      spySetItem.mockRestore();
+    }
+  });
+});
+

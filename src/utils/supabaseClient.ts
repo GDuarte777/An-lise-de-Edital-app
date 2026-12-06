@@ -708,36 +708,86 @@ export async function clearAllEditaisFromSupabase(ids?: string[]): Promise<Edita
 }
 
 // 2. Certidões Fiscais (certidoes_fiscais)
+function mapearLinhaCertidaoSupabase(item: any) {
+  return {
+    id: String(item.id || ""),
+    name: item.name || "Certidão",
+    emissionDate: item.emission_date || "",
+    expirationDate: item.expiration_date || "",
+    status: item.status || "valid",
+    notes: item.notes || "",
+    fileUploaded: Boolean(item.file_uploaded || item.file_base64),
+    fileName: item.file_name || "",
+    fileBase64: item.file_base64 || undefined,
+    fileMimeType: item.file_mime_type || undefined,
+    documentMatchesRow: item.document_matches_row,
+    validationFeedback: item.validation_feedback || "",
+  };
+}
+
 export async function fetchCertificatesFromSupabase(): Promise<any[]> {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client || isTableMissing("certidoes_fiscais")) return [];
   try {
-    const user = await getActiveUser();
-    if (!user) return [];
+    const { userId, guestId } = await getActiveSessionContext();
+    if (!userId && !guestId) return [];
+
+    const filtrarDoUsuario = (linhas: any[]) =>
+      (linhas || []).filter((r: any) => {
+        const owner = r?.user_id ? String(r.user_id) : "";
+        return !owner || owner === userId || owner === guestId;
+      });
+
+    // 1. Tentativa direta buscando todos os campos (incluindo file_base64)
     const { data, error } = await client
       .from("certidoes_fiscais")
       .select("*")
-      .eq("user_id", user.id)
       .order("updated_at", { ascending: false });
-    if (error) {
-      console.warn("fetchCertificatesFromSupabase error:", error.message);
+
+    if (!error && Array.isArray(data)) {
+      return filtrarDoUsuario(data).map(mapearLinhaCertidaoSupabase);
+    }
+
+    if (error && isTableMissingError(error)) {
+      markTableMissing("certidoes_fiscais");
       return [];
     }
-    return (data || []).map(item => ({
-      id: item.id,
-      name: item.name,
-      emissionDate: item.emission_date,
-      expirationDate: item.expiration_date,
-      status: item.status,
-      notes: item.notes,
-      fileUploaded: item.file_uploaded,
-      fileName: item.file_name,
-      fileBase64: item.file_base64,
-      fileMimeType: item.file_mime_type,
-      documentMatchesRow: item.document_matches_row,
-      validationFeedback: item.validation_feedback
-    }));
-  } catch {
+
+    // 2. Fallback em duas etapas caso o pacote com múltiplos file_base64 tenha estourado timeout/limite:
+    // busca primeiro os metadados leves e depois hidrata file_base64 individualmente.
+    console.warn("fetchCertificatesFromSupabase full select warning, trying metadata fallback:", error?.message);
+    const { data: metaRows, error: metaErr } = await client
+      .from("certidoes_fiscais")
+      .select(
+        "id, user_id, name, emission_date, expiration_date, status, notes, file_uploaded, file_name, file_mime_type, document_matches_row, validation_feedback, updated_at"
+      )
+      .order("updated_at", { ascending: false });
+
+    if (metaErr || !Array.isArray(metaRows)) {
+      if (metaErr && isTableMissingError(metaErr)) markTableMissing("certidoes_fiscais");
+      return [];
+    }
+
+    const doUsuario = filtrarDoUsuario(metaRows);
+    const hidratadas = await Promise.all(
+      doUsuario.map(async (row: any) => {
+        if (!row.file_uploaded) return mapearLinhaCertidaoSupabase(row);
+        try {
+          const { data: fileRow } = await client
+            .from("certidoes_fiscais")
+            .select("file_base64")
+            .eq("id", row.id)
+            .limit(1);
+          const base64 = Array.isArray(fileRow) && fileRow[0]?.file_base64 ? fileRow[0].file_base64 : undefined;
+          return mapearLinhaCertidaoSupabase({ ...row, file_base64: base64 });
+        } catch {
+          return mapearLinhaCertidaoSupabase(row);
+        }
+      })
+    );
+    return hidratadas;
+  } catch (err: any) {
+    console.warn("fetchCertificatesFromSupabase exception:", err?.message || err);
     return [];
   }
 }
@@ -745,19 +795,20 @@ export async function fetchCertificatesFromSupabase(): Promise<any[]> {
 export async function saveCertificateToSupabase(item: any): Promise<{ success: boolean; message: string }> {
   const client = getSupabaseClient();
   if (!client) return { success: false, message: "Supabase não configurado." };
+  if (isTableMissing("certidoes_fiscais")) return { success: false, message: "Tabela certidoes_fiscais ausente." };
   try {
-    const user = await getActiveUser();
-    if (!user) return { success: false, message: "Usuário não autenticado." };
-    
+    const { userId } = await getActiveSessionContext();
+    if (!userId) return { success: false, message: "Usuário não autenticado." };
+
     const record = {
       id: item.id,
-      user_id: user.id,
-      name: item.name,
+      user_id: userId,
+      name: item.name || "Certidão",
       emission_date: item.emissionDate || null,
       expiration_date: item.expirationDate || null,
-      status: item.status,
+      status: item.status || "valid",
       notes: item.notes || "",
-      file_uploaded: !!item.fileUploaded,
+      file_uploaded: Boolean(item.fileUploaded || item.fileBase64),
       file_name: item.fileName || "",
       file_base64: item.fileBase64 || null,
       file_mime_type: item.fileMimeType || null,
@@ -770,7 +821,10 @@ export async function saveCertificateToSupabase(item: any): Promise<{ success: b
       .from("certidoes_fiscais")
       .upsert([record], { onConflict: "id" });
 
-    if (error) throw error;
+    if (error) {
+      if (isTableMissingError(error)) markTableMissing("certidoes_fiscais");
+      throw error;
+    }
     return { success: true, message: "Certidão salva com sucesso no Supabase!" };
   } catch (err: any) {
     console.warn("saveCertificateToSupabase error:", err?.message || err);
@@ -1382,26 +1436,110 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
 
 export async function deleteDisputaFromSupabase(id: string): Promise<boolean> {
   const client = getSupabaseClient();
+  const config = getSupabaseConfig();
   if (!client || isTableMissing("planilhas_disputas")) return false;
-  try {
-    const user = await getActiveUser();
-    const guestId = getGuestUserId();
-    const userId = user?.id || guestId;
 
-    const { error } = await client
+  const strId = String(id || "").trim();
+  if (!strId) return true;
+
+  try {
+    const { userId, guestId, accessToken } = await getActiveSessionContext();
+    const baseUrl = config.url.replace(/\/+$/, "");
+    const headers: Record<string, string> = {
+      apikey: config.anonKey,
+      Authorization: `Bearer ${accessToken || config.anonKey}`,
+      Prefer: "return=representation",
+    };
+
+    // 1. DELETE direto via fetch com keepalive: true para sobreviver a recarregamento de página
+    if (baseUrl && config.anonKey) {
+      try {
+        const resp = await fetch(
+          `${baseUrl}/rest/v1/planilhas_disputas?id=eq.${encodeURIComponent(strId)}`,
+          {
+            method: "DELETE",
+            headers,
+            keepalive: true,
+          }
+        );
+        if (resp.ok) {
+          const deletedRows = await resp.json().catch(() => []);
+          if (Array.isArray(deletedRows) && deletedRows.length > 0) {
+            return true;
+          }
+        }
+      } catch {
+        // prossegue para fallback via Supabase JS client
+      }
+    }
+
+    // 2. DELETE via cliente Supabase diretamente pelo id e verificando se removeu a linha
+    const { data, error } = await client
       .from("planilhas_disputas")
       .delete()
-      .eq("id", id)
-      .or(`user_id.eq.${userId},user_id.eq.${guestId}`);
+      .eq("id", strId)
+      .select("id");
 
-    if (error) {
-      if (isTableMissingError(error)) {
-        markTableMissing("planilhas_disputas");
-        return false;
-      }
-      // Fallback: delete by id alone
-      await client.from("planilhas_disputas").delete().eq("id", id);
+    if (error && isTableMissingError(error)) {
+      markTableMissing("planilhas_disputas");
+      return false;
     }
+
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return true;
+    }
+
+    // 3. Verifica se a linha ainda existe no banco (pode já ter sido removida)
+    const { data: remaining, error: checkErr } = await client
+      .from("planilhas_disputas")
+      .select("id, user_id")
+      .eq("id", strId)
+      .limit(1);
+
+    if (!checkErr && (!remaining || remaining.length === 0)) {
+      return true;
+    }
+
+    // 4. Se ainda existe, remove pelo user_id exato gravado na linha (ou null)
+    const rowOwner = remaining?.[0]?.user_id ? String(remaining[0].user_id) : "";
+    if (rowOwner) {
+      const { data: dOwner } = await client
+        .from("planilhas_disputas")
+        .delete()
+        .eq("id", strId)
+        .eq("user_id", rowOwner)
+        .select("id");
+      if (Array.isArray(dOwner) && dOwner.length > 0) {
+        return true;
+      }
+    } else {
+      const { data: dNull } = await client
+        .from("planilhas_disputas")
+        .delete()
+        .eq("id", strId)
+        .is("user_id", null)
+        .select("id");
+      if (Array.isArray(dNull) && dNull.length > 0) {
+        return true;
+      }
+    }
+
+    if (userId || guestId) {
+      const orClause =
+        guestId && guestId !== userId
+          ? `user_id.eq.${userId},user_id.eq.${guestId}`
+          : `user_id.eq.${userId || guestId}`;
+      const { data: dataOr } = await client
+        .from("planilhas_disputas")
+        .delete()
+        .eq("id", strId)
+        .or(orClause)
+        .select("id");
+      if (Array.isArray(dataOr) && dataOr.length > 0) {
+        return true;
+      }
+    }
+
     return true;
   } catch {
     return false;

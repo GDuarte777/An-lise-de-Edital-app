@@ -14,10 +14,18 @@ import { getContrastTextColor } from "../utils/disputaDates";
 import { encontrarEditalDaDisputa } from "../utils/disputaDossie";
 import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
 import { useEditalHistory } from "../utils/editalHistory";
+import {
+  marcarDisputaPendenteSync,
+  limparDisputaPendenteSync,
+  marcarDisputaExcluida,
+  lerDisputasExcluidas,
+  mesclarDisputasComPendentesLocais,
+} from "../utils/disputaSync";
 import DisputaDateTag from "./DisputaDateTag";
 import CalendarTab from "./CalendarTab";
 import {
   fetchDisputasFromSupabase,
+  fetchDisputasComStatus,
   saveDisputaToSupabase,
   deleteDisputaFromSupabase,
   subscribeToSupabaseTable,
@@ -337,12 +345,13 @@ export default function DisputasSheetTab({
   const [disputas, setDisputas] = useState<DisputaRow[]>(() => {
     const saved = localStorage.getItem("aip_disputas_sheet");
     const foraDoCalendario = lerDisputasForaDoCalendario();
+    const excluidas = lerDisputasExcluidas();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
           return parsed
-            .filter((r: any) => r.id !== "disp-101")
+            .filter((r: any) => r.id !== "disp-101" && !excluidas.has(String(r.id)))
             .map((r: any) => ({
               ...r,
               noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id)
@@ -362,39 +371,68 @@ export default function DisputasSheetTab({
   const realtimeConnectedRef = useRef(false);
 
   // ═══════════════════════════════════════════════════════════════════
-  // SUPABASE → fonte da verdade. Substitui completamente o estado local.
-  // Itens locais pendentes (criados offline) são re-salvos no Supabase
-  // caso ainda não existam no banco — mas o banco NUNCA é sobrescrito
-  // por dados locais que já foram deletados remotamente.
+  // SUPABASE → fonte da verdade. Substitui o estado local preservando
+  // apenas itens explicitamente marcados em `pendentesSync` e respeitando
+  // a lista de lápides (`excluidas`) para NUNCA ressuscitar disputas apagadas.
   // ═══════════════════════════════════════════════════════════════════
   const refreshFromSupabase = useCallback(async (showToastFeedback = false) => {
     setSyncingWithSupabase(true);
     try {
-      const dbRows = await fetchDisputasFromSupabase();
+      const resultado = await fetchDisputasComStatus().catch(() => null);
+      let dbRows: DisputaRow[] | null = null;
+      if (resultado && resultado.ok && Array.isArray(resultado.rows)) {
+        dbRows = resultado.rows;
+      } else if (!resultado) {
+        const legacy = await fetchDisputasFromSupabase();
+        if (Array.isArray(legacy)) dbRows = legacy;
+      }
+
       if (Array.isArray(dbRows)) {
-        setDisputas(prev => {
-          // Build a set of IDs that exist in the DB
-          const dbIds = new Set(dbRows.map(r => r.id));
-
-          // Find local rows that are NOT yet in DB (created offline / pending upload)
-          // Only upload those — never re-upload rows that the DB doesn't have
-          // because they may have been intentionally deleted from another device
-          const pendingLocalRows = prev.filter(r => !dbIds.has(r.id));
-          if (pendingLocalRows.length > 0) {
-            pendingLocalRows.forEach(r => {
-              saveDisputaToSupabase(r).catch(() => {});
-            });
+        let localCacheRows: DisputaRow[] = [];
+        try {
+          const savedLocal = localStorage.getItem("aip_disputas_sheet");
+          if (savedLocal) {
+            const parsedLocal = JSON.parse(savedLocal);
+            if (Array.isArray(parsedLocal)) localCacheRows = parsedLocal;
           }
+        } catch {
+          // ignore
+        }
 
-          // Supabase is the source of truth — use DB rows as the final state
-          // Pending local rows are appended optimistically while they upload
-          const finalRows = [...dbRows, ...pendingLocalRows];
-          localStorage.setItem("aip_disputas_sheet", JSON.stringify(finalRows));
-          return finalRows;
-        });
+        const { rows: mescladas, pendentesReenviar, excluidasNoBanco } =
+          mesclarDisputasComPendentesLocais(dbRows, localCacheRows);
+
+        setDisputas(mescladas);
+        localStorage.setItem("aip_disputas_sheet", JSON.stringify(mescladas));
+
+        if (excluidasNoBanco.length > 0) {
+          excluidasNoBanco.forEach((id) => {
+            deleteDisputaFromSupabase(id).catch(() => {});
+          });
+        }
+
+        if (pendentesReenviar.length > 0) {
+          pendentesReenviar.forEach((p) => {
+            saveDisputaToSupabase(p)
+              .then((res) => {
+                if (res?.success) limparDisputaPendenteSync(p.id);
+              })
+              .catch(() => {});
+          });
+        }
 
         if (showToastFeedback) {
-          showToast(`Sincronizado! ${dbRows.length} planilha(s) carregada(s) do Supabase.`);
+          showToast(`Sincronizado! ${mescladas.length} disputa(s) carregada(s) do Supabase.`);
+        }
+      } else {
+        const excluidas = lerDisputasExcluidas();
+        if (excluidas.size > 0) {
+          setDisputas((prev) => {
+            if (!prev.some((r) => excluidas.has(r.id))) return prev;
+            const filtradas = prev.filter((r) => !excluidas.has(r.id));
+            localStorage.setItem("aip_disputas_sheet", JSON.stringify(filtradas));
+            return filtradas;
+          });
         }
       }
     } catch (e) {
@@ -415,9 +453,11 @@ export default function DisputasSheetTab({
         if (!payload) return;
 
         const eventType = payload.eventType; // 'INSERT' | 'UPDATE' | 'DELETE' | '*'
+        const excluidas = lerDisputasExcluidas();
         
         if (eventType === "INSERT" && payload.new) {
           const newRow = mapDisputaFromDb(payload.new);
+          if (excluidas.has(newRow.id)) return;
           setDisputas(prev => {
             if (prev.some(r => r.id === newRow.id)) {
               const updated = prev.map(r => r.id === newRow.id ? newRow : r);
@@ -436,6 +476,7 @@ export default function DisputasSheetTab({
           showToast(`✅ Planilha sincronizada em tempo real: ${newRow.produtoItem?.slice(0, 32) || newRow.orgao}`);
         } else if (eventType === "UPDATE" && payload.new) {
           const updatedRow = mapDisputaFromDb(payload.new);
+          if (excluidas.has(updatedRow.id)) return;
           setDisputas(prev => {
             const exists = prev.some(r => r.id === updatedRow.id);
             let updated: DisputaRow[];
@@ -1039,9 +1080,15 @@ export default function DisputasSheetTab({
 
     if (editingRow) {
       const updatedRow = { ...editingRow, ...formData } as DisputaRow;
-      setDisputas(prev => prev.map(r => r.id === editingRow.id ? updatedRow : r));
+      marcarDisputaPendenteSync(updatedRow.id);
+      setDisputas(prev => {
+        const next = prev.map(r => r.id === editingRow.id ? updatedRow : r);
+        localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+        return next;
+      });
       saveDisputaToSupabase(updatedRow).then(res => {
         if (res.success) {
+          limparDisputaPendenteSync(updatedRow.id);
           showToast("Disputa atualizada no Supabase e na planilha!");
         } else {
           showToast("Disputa atualizada na planilha local.", "info");
@@ -1065,10 +1112,16 @@ export default function DisputasSheetTab({
         observacoes: formData.observacoes || "",
         linkPNCP: formData.linkPNCP || ""
       };
-      setDisputas(prev => [newRow, ...prev]);
+      marcarDisputaPendenteSync(newRow.id);
+      setDisputas(prev => {
+        const next = [newRow, ...prev];
+        localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+        return next;
+      });
       confetti({ particleCount: 35, spread: 40 });
       saveDisputaToSupabase(newRow).then(res => {
         if (res.success) {
+          limparDisputaPendenteSync(newRow.id);
           showToast("Nova disputa salva com sucesso no Supabase e na planilha!");
         } else {
           showToast("Nova disputa salva na planilha local.", "info");
@@ -1087,22 +1140,41 @@ export default function DisputasSheetTab({
     }
   };
 
-  const confirmDeleteRow = () => {
+  const executarExclusaoDisputa = useCallback(async (id: string) => {
+    const strId = String(id || "").trim();
+    if (!strId) return;
+    marcarDisputaExcluida(strId);
+    setDisputas(prev => {
+      const next = prev.filter(r => r.id !== strId);
+      localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+      return next;
+    });
+    try {
+      await deleteDisputaFromSupabase(strId);
+    } catch {
+      // tombstone already recorded so it won't resurrect
+    }
+    window.dispatchEvent(new Event("aip_sync_disputas"));
+  }, []);
+
+  const confirmDeleteRow = async () => {
     if (!rowToDelete) return;
     const id = rowToDelete.id;
-    setDisputas(prev => prev.filter(r => r.id !== id));
-    deleteDisputaFromSupabase(id).catch(() => {});
-    showToast("Linha removida com sucesso.", "info");
     setRowToDelete(null);
+    await executarExclusaoDisputa(id);
+    showToast("Disputa excluída com sucesso.", "info");
   };
 
   // Change Status Quick Handler
   const handleStatusChange = (id: string, newStatus: DisputaStatus) => {
+    marcarDisputaPendenteSync(id);
     setDisputas(prev => {
       const next = prev.map(r => {
         if (r.id === id) {
           const updated = { ...r, status: newStatus };
-          saveDisputaToSupabase(updated).catch(e => console.warn("Erro ao atualizar status no Supabase:", e));
+          saveDisputaToSupabase(updated)
+            .then(res => { if (res?.success) limparDisputaPendenteSync(id); })
+            .catch(e => console.warn("Erro ao atualizar status no Supabase:", e));
           return updated;
         }
         return r;
@@ -1121,6 +1193,7 @@ export default function DisputasSheetTab({
   const handleToggleCalendario = (id: string) => {
     let novoValor = true;
     let orgaoNome = "";
+    marcarDisputaPendenteSync(id);
     setDisputas(prev => {
       const next = prev.map(r => {
         if (r.id === id) {
@@ -1129,7 +1202,9 @@ export default function DisputasSheetTab({
           orgaoNome = r.orgao || r.numeroLicitacao || "Disputa";
           definirDisputaNoCalendarioLocal(id, novoValor);
           const updated = { ...r, noCalendario: novoValor };
-          saveDisputaToSupabase(updated).catch(e => console.warn("Erro ao atualizar calendário no Supabase:", e));
+          saveDisputaToSupabase(updated)
+            .then(res => { if (res?.success) limparDisputaPendenteSync(id); })
+            .catch(e => console.warn("Erro ao atualizar calendário no Supabase:", e));
           return updated;
         }
         return r;
@@ -1963,6 +2038,7 @@ export default function DisputasSheetTab({
           onExternalStatusFilterChange={setStatusFilter}
           onExternalStatusChange={handleStatusChange}
           onExternalToggleCalendario={handleToggleCalendario}
+          onExternalDeleteDisputa={executarExclusaoDisputa}
           onVerDossie={handleVerDossie}
           disputasComDossie={disputasComDossie}
         />

@@ -29,6 +29,8 @@ import { parseDisputaDate, getContrastTextColor } from "../utils/disputaDates";
 import {
   marcarDisputaPendenteSync,
   limparDisputaPendenteSync,
+  marcarDisputaExcluida,
+  lerDisputasExcluidas,
   mesclarDisputasComPendentesLocais,
 } from "../utils/disputaSync";
 import { baixarIcsDeDisputas, contarDisputasExportaveis } from "../utils/icsExport";
@@ -60,6 +62,7 @@ interface CalendarTabProps {
   onExternalStatusFilterChange?: (newFilter: string) => void;
   onExternalStatusChange?: (id: string, newStatus: DisputaStatus) => void;
   onExternalToggleCalendario?: (id: string) => void;
+  onExternalDeleteDisputa?: (id: string) => Promise<void> | void;
   onVerDossie?: (row: DisputaRow) => void;
   disputasComDossie?: Set<string>;
 }
@@ -119,6 +122,7 @@ export default function CalendarTab({
   onExternalStatusFilterChange,
   onExternalStatusChange,
   onExternalToggleCalendario,
+  onExternalDeleteDisputa,
   onVerDossie,
   disputasComDossie,
 }: CalendarTabProps) {
@@ -138,14 +142,17 @@ export default function CalendarTab({
   const [internalDisputas, setDisputas] = useState<DisputaRow[]>(() => {
     const saved = localStorage.getItem("aip_disputas_sheet");
     const foraDoCalendario = lerDisputasForaDoCalendario();
+    const excluidas = lerDisputasExcluidas();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          return parsed.map((r: any) => ({
-            ...r,
-            noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id)
-          }));
+          return parsed
+            .filter((r: any) => r?.id && !excluidas.has(r.id))
+            .map((r: any) => ({
+              ...r,
+              noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id)
+            }));
         }
       } catch (e) {
         console.error(e);
@@ -167,6 +174,8 @@ export default function CalendarTab({
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
   const [selectedDay, setSelectedDay] = useState<Date | null>(null);
+  const [disputaParaExcluir, setDisputaParaExcluir] = useState<DisputaRow | null>(null);
+  const [excluindoDisputa, setExcluindoDisputa] = useState(false);
 
   const editalHistory = useEditalHistory();
   const [selectedHistoryId, setSelectedHistoryId] = useState<string>("");
@@ -215,12 +224,18 @@ export default function CalendarTab({
         } catch {
           // ignore
         }
-        const { rows: mescladas, pendentesReenviar } = mesclarDisputasComPendentesLocais(
+        const { rows: mescladas, pendentesReenviar, excluidasNoBanco } = mesclarDisputasComPendentesLocais(
           resultado.rows,
           localRows
         );
         setDisputas(mescladas);
         localStorage.setItem("aip_disputas_sheet", JSON.stringify(mescladas));
+
+        if (excluidasNoBanco.length > 0) {
+          excluidasNoBanco.forEach((exId) => {
+            deleteDisputaFromSupabase(exId).catch(() => {});
+          });
+        }
 
         if (pendentesReenviar.length > 0) {
           pendentesReenviar.forEach((p) => {
@@ -558,23 +573,42 @@ export default function CalendarTab({
     }
   };
 
-  const excluirDisputa = async (row: DisputaRow) => {
-    if (!window.confirm(`Remover "${row.orgao || "esta disputa"}" do calendário e da Planilha?`)) return;
+  const solicitarExclusaoDisputa = (row: DisputaRow) => {
+    setDisputaParaExcluir(row);
+  };
 
-    limparDisputaPendenteSync(row.id);
-    setDisputas(prev => {
-      const nova = prev.filter(r => r.id !== row.id);
+  const confirmarExclusaoDisputa = async () => {
+    if (!disputaParaExcluir) return;
+    const row = disputaParaExcluir;
+    setExcluindoDisputa(true);
+
+    marcarDisputaExcluida(row.id);
+    setDisputas((prev) => {
+      const nova = prev.filter((r) => r.id !== row.id);
       localStorage.setItem("aip_disputas_sheet", JSON.stringify(nova));
       return nova;
     });
-    setSelectedDay(null);
+
+    if (selectedDay) {
+      const restantesNoDia = (eventsByDay.get(dayKey(selectedDay)) || []).filter((r) => r.id !== row.id);
+      if (restantesNoDia.length === 0) {
+        setSelectedDay(null);
+      }
+    }
 
     try {
-      await deleteDisputaFromSupabase(row.id);
+      if (onExternalDeleteDisputa) {
+        await onExternalDeleteDisputa(row.id);
+      } else {
+        await deleteDisputaFromSupabase(row.id);
+        window.dispatchEvent(new Event("aip_sync_disputas"));
+      }
     } catch (err) {
       console.warn("Erro ao excluir disputa no Supabase:", err);
+    } finally {
+      setExcluindoDisputa(false);
+      setDisputaParaExcluir(null);
     }
-    window.dispatchEvent(new Event("aip_sync_disputas"));
   };
 
   const selectedDayEvents = selectedDay ? (eventsByDay.get(dayKey(selectedDay)) || []) : [];
@@ -705,11 +739,21 @@ export default function CalendarTab({
                     type="button"
                     size="icon"
                     variant="ghost"
-                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                    title="Remover do Calendário"
+                    className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                    title="Retirar apenas do Calendário (mantém na Planilha)"
                     onClick={() => handleRemoverDoCalendario(row.id)}
                   >
                     <CalendarX className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    title="Excluir definitivamente do Calendário e da Planilha"
+                    onClick={() => solicitarExclusaoDisputa(row)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               </div>
@@ -1029,7 +1073,7 @@ export default function CalendarTab({
                     variant="ghost"
                     size="sm"
                     className="h-7 gap-1 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    onClick={() => excluirDisputa(row)}
+                    onClick={() => solicitarExclusaoDisputa(row)}
                   >
                     <Trash2 className="h-3 w-3 shrink-0" />
                     <span>Excluir</span>
@@ -1240,6 +1284,66 @@ export default function CalendarTab({
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ─────────── Modal de confirmação de exclusão definitiva ─────────── */}
+      <Dialog
+        open={!!disputaParaExcluir}
+        onOpenChange={(aberto) => {
+          if (!aberto && !excluindoDisputa) setDisputaParaExcluir(null);
+        }}
+      >
+        <DialogContent className="w-full max-w-[calc(100vw-1.5rem)] p-5 sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-bold text-destructive">
+              <Trash2 className="h-4.5 w-4.5 shrink-0" />
+              <span>Confirmar exclusão definitiva</span>
+            </DialogTitle>
+            <DialogDescription className="pt-1 text-xs leading-relaxed text-muted-foreground">
+              Tem certeza que deseja excluir definitivamente esta disputa do Calendário e da Planilha de Disputas?
+            </DialogDescription>
+          </DialogHeader>
+
+          {disputaParaExcluir && (
+            <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs space-y-1">
+              <p className="font-semibold text-foreground break-words">
+                {disputaParaExcluir.orgao || "Órgão não informado"}
+              </p>
+              {disputaParaExcluir.numeroLicitacao && (
+                <p className="font-mono font-bold text-primary">
+                  {disputaParaExcluir.numeroLicitacao}
+                </p>
+              )}
+              {disputaParaExcluir.dataHoraDisputa && (
+                <p className="text-muted-foreground">
+                  Sessão: {disputaParaExcluir.dataHoraDisputa}
+                </p>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={excluindoDisputa}
+              onClick={() => setDisputaParaExcluir(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={excluindoDisputa}
+              onClick={confirmarExclusaoDisputa}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{excluindoDisputa ? "Excluindo..." : "Sim, Excluir Definitivamente"}</span>
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
