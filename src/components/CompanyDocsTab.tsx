@@ -345,9 +345,9 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
             }
           });
 
-          // Adiciona certidões padrão que ainda não estavam na lista salva
+          // Adiciona certidões padrão que ainda não estavam na lista salva e não foram excluídas pelo usuário
           INITIAL_CERTIFICATES.forEach((m) => {
-            if (!standardIdsInCleaned.has(m.id)) {
+            if (!standardIdsInCleaned.has(m.id) && !excluidas.has(m.id)) {
               orderedCerts.push(sanitizarCertidao(m, evaluateStatus));
             }
           });
@@ -363,10 +363,10 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
         }
       } catch (e) {
         console.warn("Erro ao ler cache local de certidões:", e);
-        return INITIAL_CERTIFICATES;
+        return INITIAL_CERTIFICATES.filter((m) => !excluidas.has(m.id));
       }
     }
-    return INITIAL_CERTIFICATES;
+    return INITIAL_CERTIFICATES.filter((m) => !excluidas.has(m.id));
   });
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -1283,74 +1283,25 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
   };
 
   const handleDeleteAttachment = async (certId: string) => {
-    const isStandard = INITIAL_CERTIFICATES.some(c => c.id === certId);
-    
-    if (isStandard) {
-      triggerConfirm(
-        "Remover Anexo",
-        "Deseja remover o arquivo anexo deste documento?",
-        async () => {
-          void removerArquivoCertidaoDoIndexedDB(certId);
-          const updatedCerts = certs.map(c => 
-            c.id === certId 
-              ? { 
-                  ...c, 
-                  fileUploaded: false,
-                  fileName: undefined,
-                  fileBase64: undefined,
-                  fileMimeType: undefined,
-                  expirationDate: "",
-                  emissionDate: "", 
-                  status: "expired" as const, 
-                  documentMatchesRow: undefined, 
-                  validationFeedback: undefined 
-                } 
-              : c
-          );
-          setCerts(updatedCerts);
+    const targetCert = certs.find((c) => c.id === certId);
+    const labelDoc = targetCert?.name ? `"${targetCert.name}"` : "este documento";
 
-          // Instantly sync this deleted/cleared state to Supabase so that it is updated immediately
-          const certToUpdate = updatedCerts.find(c => c.id === certId);
-          if (certToUpdate) {
-            try {
-              const res = await saveCertificateToSupabase(certToUpdate);
-              if (res.success) {
-                setInfoMessage("Anexo removido e sincronizado no Supabase com sucesso!");
-                setTimeout(() => setInfoMessage(null), 5000);
-              } else {
-                console.warn("Erro ao salvar exclusão no Supabase:", res.message);
-              }
-            } catch (e) {
-              console.error("Erro técnico ao salvar exclusão no Supabase:", e);
-            }
-          }
+    triggerConfirm(
+      "Excluir Documento",
+      `Deseja excluir ${labelDoc} definitivamente da sua lista de documentações?`,
+      async () => {
+        marcarCertidaoExcluida(certId);
+        void removerArquivoCertidaoDoIndexedDB(certId);
+        setCerts((prev) => prev.filter((c) => c.id !== certId));
+        try {
+          await deleteCertificateFromSupabase(certId);
+          setInfoMessage("Documento excluído com sucesso!");
+          setTimeout(() => setInfoMessage(null), 5000);
+        } catch (e) {
+          console.error("Erro ao deletar certidão do Supabase:", e);
         }
-      );
-    } else {
-      triggerConfirm(
-        "Excluir Certidão",
-        "Deseja excluir esta certidão personalizada por completo?",
-        async () => {
-          marcarCertidaoExcluida(certId);
-          void removerArquivoCertidaoDoIndexedDB(certId);
-          try {
-            const success = await deleteCertificateFromSupabase(certId);
-            if (success) {
-              setCerts(prev => prev.filter(c => c.id !== certId));
-              setInfoMessage("Certidão personalizada removida do Supabase com sucesso!");
-              setTimeout(() => setInfoMessage(null), 5000);
-            } else {
-              // Fallback local deletion if Supabase delete fails or isn't fully configured
-              setCerts(prev => prev.filter(c => c.id !== certId));
-              console.warn("Erro ao deletar certidão do Supabase, removido localmente.");
-            }
-          } catch (e) {
-            console.error("Erro ao deletar certidão:", e);
-            setCerts(prev => prev.filter(c => c.id !== certId));
-          }
-        }
-      );
-    }
+      }
+    );
   };
 
   const handleManualApprove = async (certId: string) => {
@@ -2228,16 +2179,28 @@ Retorne exclusivamente o JSON estruturado.
                           {isAnalyzing ? (
                             <span className="text-[11px] text-primary animate-pulse font-medium">Processando arquivo...</span>
                           ) : !isUploaded ? (
-                            <label className="w-full sm:w-auto flex items-center justify-center gap-1.5 bg-primary/10 hover:bg-primary/15 border border-primary/30 text-primary font-semibold rounded-lg px-3.5 py-2 text-[11px] transition duration-150 cursor-pointer shadow-xs">
-                              <FileUp className="w-3.5 h-3.5" />
-                              <span>Fazer Upload IA</span>
-                              <input
-                                type="file"
-                                className="hidden"
-                                accept=".pdf,.png,.jpg,.jpeg,.txt"
-                                onChange={(e) => handleUploadFile(cert.id, e)}
-                              />
-                            </label>
+                            <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                              <label className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 bg-primary/10 hover:bg-primary/15 border border-primary/30 text-primary font-semibold rounded-lg px-3.5 py-2 text-[11px] transition duration-150 cursor-pointer shadow-xs">
+                                <FileUp className="w-3.5 h-3.5" />
+                                <span>Fazer Upload IA</span>
+                                <input
+                                  type="file"
+                                  className="hidden"
+                                  accept=".pdf,.png,.jpg,.jpeg,.txt"
+                                  onChange={(e) => handleUploadFile(cert.id, e)}
+                                />
+                              </label>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => handleDeleteAttachment(cert.id)}
+                                className="gap-1 text-[11px] h-auto px-3 py-2 bg-destructive/10 border-destructive/30 text-destructive hover:bg-destructive/20 hover:text-destructive"
+                                title="Excluir este documento da lista"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Excluir</span>
+                              </Button>
+                            </div>
                           ) : (
                             <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
                               <AcoesArquivoCertidao
@@ -2437,16 +2400,27 @@ Retorne exclusivamente o JSON estruturado.
                               {isAnalyzing ? (
                                 <span className="text-[10px] text-primary font-medium animate-pulse">Lendo...</span>
                               ) : !isUploaded ? (
-                                <label className="flex items-center justify-center gap-1 bg-primary/10 hover:bg-primary/15 border border-primary/30 text-primary font-semibold rounded px-1.5 py-1 text-[10px] transition duration-150 cursor-pointer shadow-xs">
-                                  <FileUp className="w-3 h-3" />
-                                  <span>Upload</span>
-                                  <input
-                                    type="file"
-                                    className="hidden"
-                                    accept=".pdf,.png,.jpg,.jpeg,.txt"
-                                    onChange={(e) => handleUploadFile(cert.id, e)}
-                                  />
-                                </label>
+                                <div className="flex items-center gap-1">
+                                  <label className="flex items-center justify-center gap-1 bg-primary/10 hover:bg-primary/15 border border-primary/30 text-primary font-semibold rounded px-1.5 py-1 text-[10px] transition duration-150 cursor-pointer shadow-xs">
+                                    <FileUp className="w-3 h-3" />
+                                    <span>Upload</span>
+                                    <input
+                                      type="file"
+                                      className="hidden"
+                                      accept=".pdf,.png,.jpg,.jpeg,.txt"
+                                      onChange={(e) => handleUploadFile(cert.id, e)}
+                                    />
+                                  </label>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => handleDeleteAttachment(cert.id)}
+                                    className="h-7 w-7 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                                    title="Excluir documento da lista"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </Button>
+                                </div>
                               ) : (
                                 <div className="flex items-center gap-1">
                                   <AcoesArquivoCertidao

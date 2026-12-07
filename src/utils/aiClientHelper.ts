@@ -8,13 +8,14 @@ export function normalizeGeminiModelName(model?: string | null): string {
     !clean ||
     clean.startsWith("gemini-1.") ||
     clean.startsWith("gemini-2.0") ||
-    clean.startsWith("gemini-2.5") ||
+    clean.startsWith("gemini-3.5") ||
+    clean.startsWith("gemini-3.8") ||
     clean === "gemini-flash-latest" ||
     clean === "gemini-flash-lite-latest" ||
     clean === "gemini-pro" ||
     clean === "gemini-pro-latest"
   ) {
-    return "gemini-3.5-flash-lite";
+    return "gemini-3.1-flash-lite";
   }
   return clean;
 }
@@ -361,6 +362,73 @@ export async function apiFetch(
         }
       : aiConfig;
 
+    const recoverEditalViaChat = async (
+      chatEndpointUrl: string,
+      configForChat: any,
+      existingPncp?: any
+    ): Promise<Response | null> => {
+      try {
+        const allFiles = [
+          ...(Array.isArray(bodyObj.attachments) ? bodyObj.attachments : []),
+          ...(Array.isArray(bodyObj.attachedFiles) ? bodyObj.attachedFiles : []),
+          ...(Array.isArray(bodyObj.files) ? bodyObj.files : []),
+          ...(bodyObj.fileBase64
+            ? [{ base64: bodyObj.fileBase64, name: bodyObj.fileName, type: bodyObj.fileType }]
+            : []),
+        ];
+        const firstFile = allFiles.find(
+          (f: any) => f && (f.uploadId || f.base64 || f.fileBase64 || f.data)
+        );
+        const rawTextSnippet = String(bodyObj.textInput || "").slice(0, 45_000);
+        const chatMessages: any[] = [
+          {
+            role: "user",
+            content: `Analise o Edital anexado e retorne EXCLUSIVAMENTE um JSON válido com identificacaoCertame, itensEdital, documentosExigidos, pontosPositivos, pontosAlerta, viabilidadeFinanceira, logisticaCronograma, especificacoesTecnicas, burocraciaBarreiras, parecerFinal, dossieExecutivo e reportMarkdown.\n${rawTextSnippet}`,
+            ...(firstFile
+              ? {
+                  attachment: {
+                    name: firstFile.name || firstFile.fileName || "edital.pdf",
+                    type: firstFile.type || firstFile.fileType || "application/pdf",
+                    data: firstFile.base64 || firstFile.fileBase64 || firstFile.data,
+                    uploadId: firstFile.uploadId,
+                  },
+                }
+              : {}),
+          },
+        ];
+
+        const chatResp = await fetch(chatEndpointUrl, {
+          method: "POST",
+          headers,
+          signal: options.signal,
+          body: JSON.stringify({
+            messages: chatMessages,
+            aiConfig: configForChat,
+          }),
+        });
+
+        if (chatResp.ok) {
+          const chatJson = await chatResp.json().catch(() => null);
+          if (chatJson?.reply && !chatJson?.degraded) {
+            const parsed = cleanAndParseJsonFallback(chatJson.reply);
+            if (parsed && Object.keys(parsed).length > 2) {
+              const normalized = normalizeEditalAnalysisFallback(parsed, String(bodyObj.textInput || ""));
+              if (existingPncp) {
+                normalized.dadosOficiaisPNCP = existingPncp;
+              }
+              return new Response(JSON.stringify({ analysis: normalized }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+          }
+        }
+      } catch (recoverErr) {
+        console.warn("[apiFetch] Falha na recuperação de analyze-edital via /api/chat:", recoverErr);
+      }
+      return null;
+    };
+
     // 1. Call the app's own Node.js / Vercel server endpoint (/api/...) first for AI routes
     if (isServerAiRoute && url.startsWith("/api/")) {
       try {
@@ -376,6 +444,20 @@ export async function apiFetch(
         const contentType = localResp.headers.get("content-type") || "";
         // Ensure it hit the Express API route and not an HTML SPA fallback
         if (localResp.status !== 404 && contentType.includes("application/json")) {
+          if (cleanPath === "/api/analyze-edital" && !localResp.ok && localResp.status >= 500) {
+            const errClone = await localResp.clone().json().catch(() => null);
+            const errStr = String(errClone?.error || "").toLowerCase();
+            if (
+              errStr.includes("503") ||
+              errStr.includes("sobrecarregado") ||
+              errStr.includes("overloaded") ||
+              errStr.includes("unavailable") ||
+              errStr.includes("high demand")
+            ) {
+              const recovered = await recoverEditalViaChat("/api/chat", localAiConfig);
+              if (recovered) return recovered;
+            }
+          }
           return localResp;
         }
       } catch {
@@ -394,65 +476,26 @@ export async function apiFetch(
     }
     const response = await fetch(urlDaApi(url), fetchOptions);
 
-    if (cleanPath === "/api/analyze-edital" && response.ok) {
+    if (cleanPath === "/api/analyze-edital") {
       const cloned = response.clone();
       const jsonData = await cloned.json().catch(() => null);
-      if (jsonData?.degraded) {
-        try {
-          const allFiles = [
-            ...(Array.isArray(bodyObj.attachments) ? bodyObj.attachments : []),
-            ...(Array.isArray(bodyObj.attachedFiles) ? bodyObj.attachedFiles : []),
-            ...(Array.isArray(bodyObj.files) ? bodyObj.files : []),
-            ...(bodyObj.fileBase64
-              ? [{ base64: bodyObj.fileBase64, name: bodyObj.fileName, type: bodyObj.fileType }]
-              : []),
-          ];
-          const firstFileWithB64 = allFiles.find((f: any) => f && (f.base64 || f.fileBase64 || f.data));
-          const chatMessages: any[] = [
-            {
-              role: "user",
-              content: `Analise o Edital anexado e retorne EXCLUSIVAMENTE um JSON válido com identificacaoCertame, itensEdital, documentosExigidos, viabilidadeFinanceira, logisticaCronograma, especificacoesTecnicas, burocraciaBarreiras, parecerFinal, dossieExecutivo e reportMarkdown.\n${String(bodyObj.textInput || "")}`,
-              ...(firstFileWithB64
-                ? {
-                    attachment: {
-                      name: firstFileWithB64.name || firstFileWithB64.fileName || "edital.pdf",
-                      type: firstFileWithB64.type || firstFileWithB64.fileType || "application/pdf",
-                      data: firstFileWithB64.base64 || firstFileWithB64.fileBase64 || firstFileWithB64.data,
-                    },
-                  }
-                : {}),
-            },
-          ];
+      const errStr = String(jsonData?.error || jsonData?.reason || "").toLowerCase();
+      const isOverloadFailure =
+        !response.ok &&
+        (response.status === 503 ||
+          errStr.includes("503") ||
+          errStr.includes("sobrecarregado") ||
+          errStr.includes("overloaded") ||
+          errStr.includes("unavailable") ||
+          errStr.includes("high demand"));
 
-          const chatResp = await fetch(urlDaApi("/api/chat"), {
-            method: "POST",
-            headers,
-            signal: options.signal,
-            body: JSON.stringify({
-              messages: chatMessages,
-              aiConfig: remoteAiConfig,
-            }),
-          });
-
-          if (chatResp.ok) {
-            const chatJson = await chatResp.json().catch(() => null);
-            if (chatJson?.reply && !chatJson?.degraded) {
-              const parsed = cleanAndParseJsonFallback(chatJson.reply);
-              if (parsed && Object.keys(parsed).length > 2) {
-                const normalized = normalizeEditalAnalysisFallback(parsed, String(bodyObj.textInput || ""));
-                if (jsonData.analysis?.dadosOficiaisPNCP) {
-                  normalized.dadosOficiaisPNCP = jsonData.analysis.dadosOficiaisPNCP;
-                }
-                return new Response(JSON.stringify({ analysis: normalized }), {
-                  status: 200,
-                  headers: { "Content-Type": "application/json" },
-                });
-              }
-            }
-          }
-        } catch (recoverErr) {
-          console.warn("[apiFetch] Falha na recuperação de analyze-edital via /api/chat:", recoverErr);
-        }
+      if (jsonData?.degraded || isOverloadFailure) {
+        const recovered = await recoverEditalViaChat(
+          urlDaApi("/api/chat"),
+          remoteAiConfig,
+          jsonData?.analysis?.dadosOficiaisPNCP
+        );
+        if (recovered) return recovered;
       }
     }
 

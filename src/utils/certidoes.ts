@@ -462,10 +462,10 @@ export function mesclarCertidoesBancoELocal(
     }
   }
 
-  // 3. Garante que todas as 16 certidões padrão estejam presentes
+  // 3. Garante que as certidões padrão não excluídas pelo usuário estejam presentes
   const padroesFaltantes: Certificate[] = [];
   for (const std of initialCerts) {
-    if (!resultadoMap.has(std.id) && !recuperadasDoBanco.some((r) => r.id === std.id)) {
+    if (!excluidas.has(std.id) && !resultadoMap.has(std.id) && !recuperadasDoBanco.some((r) => r.id === std.id)) {
       padroesFaltantes.push(hidratar(std, std.id));
     }
   }

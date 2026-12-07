@@ -236,13 +236,14 @@ export default function App() {
       !clean ||
       clean.startsWith("gemini-1.") ||
       clean.startsWith("gemini-2.0") ||
-      clean.startsWith("gemini-2.5") ||
+      clean.startsWith("gemini-3.5") ||
+      clean.startsWith("gemini-3.8") ||
       clean === "gemini-flash-latest" ||
       clean === "gemini-flash-lite-latest" ||
       clean === "gemini-pro" ||
       clean === "gemini-pro-latest"
     ) {
-      return "gemini-3.5-flash-lite";
+      return "gemini-3.1-flash-lite";
     }
     return clean;
   };

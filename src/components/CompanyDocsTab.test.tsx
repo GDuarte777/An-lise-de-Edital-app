@@ -287,5 +287,32 @@ describe("CompanyDocsTab — recuperação de Nova Certidão e proteção contra
       spySetItem.mockRestore();
     }
   });
+
+  it("permite excluir definitivamente os documentos de exemplo padrão da plataforma (mesmo pendentes) e não os recria ao recarregar", async () => {
+    semearCertidoes([]);
+    const { unmount } = renderizar();
+
+    // O primeiro documento padrão ("CND Estadual") aparece inicialmente
+    expect((await screen.findAllByText(/CND Estadual/i)).length).toBeGreaterThan(0);
+
+    // Clica no botão de excluir do primeiro documento padrão pendente ("CND Estadual")
+    const botoesExcluir = await screen.findAllByTitle(/Excluir este documento da lista|Excluir documento da lista/i);
+    expect(botoesExcluir.length).toBeGreaterThan(0);
+    fireEvent.click(botoesExcluir[0]);
+
+    // Confirma no modal de exclusão
+    const dialogo = await screen.findByRole("dialog");
+    fireEvent.click(within(dialogo).getByRole("button", { name: /Confirmar/i }));
+
+    // O documento padrão "CND Estadual" foi removido da tela
+    expect(screen.queryAllByText(/CND Estadual/i)).toHaveLength(0);
+
+    // E ao desmontar e recarregar a tela, ele continua excluído definitivamente
+    unmount();
+    renderizar();
+    await screen.findAllByText(/CND Receita Federal e INSS/i);
+    expect(screen.queryAllByText(/CND Estadual/i)).toHaveLength(0);
+  });
 });
+
 

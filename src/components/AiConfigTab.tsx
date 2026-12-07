@@ -33,7 +33,7 @@ export default function AiConfigTab() {
    * está gravado.
    */
   const [chavesCifradas, setChavesCifradas] = useState<Record<string, boolean>>({});
-  const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
+  const [geminiModel, setGeminiModel] = useState("gemini-3.1-flash-lite");
 
   const [openaiKey, setOpenaiKey] = useState("");
   const [openaiModel, setOpenaiModel] = useState("gpt-4o");
@@ -66,13 +66,14 @@ export default function AiConfigTab() {
       !clean ||
       clean.startsWith("gemini-1.") ||
       clean.startsWith("gemini-2.0") ||
-      clean.startsWith("gemini-2.5") ||
+      clean.startsWith("gemini-3.5") ||
+      clean.startsWith("gemini-3.8") ||
       clean === "gemini-flash-latest" ||
       clean === "gemini-flash-lite-latest" ||
       clean === "gemini-pro" ||
       clean === "gemini-pro-latest"
     ) {
-      return "gemini-3.5-flash-lite";
+      return "gemini-3.1-flash-lite";
     }
     return clean;
   };
@@ -173,15 +174,23 @@ export default function AiConfigTab() {
 
       localStorage.setItem("ai_gemini_key", geminiParaGravar);
       localStorage.setItem("ai_gemini_model", normGeminiModel);
+      localStorage.removeItem("gemini_api_key");
+      localStorage.removeItem("GEMINI_API_KEY");
 
       localStorage.setItem("ai_openai_key", openaiParaGravar);
       localStorage.setItem("ai_openai_model", openaiModel);
+      localStorage.removeItem("openai_api_key");
+      localStorage.removeItem("OPENAI_API_KEY");
 
       localStorage.setItem("ai_anthropic_key", anthropicParaGravar);
       localStorage.setItem("ai_anthropic_model", anthropicModel);
+      localStorage.removeItem("anthropic_api_key");
+      localStorage.removeItem("ANTHROPIC_API_KEY");
 
       localStorage.setItem("ai_deepseek_key", deepseekParaGravar);
       localStorage.setItem("ai_deepseek_model", deepseekModel);
+      localStorage.removeItem("deepseek_api_key");
+      localStorage.removeItem("DEEPSEEK_API_KEY");
 
       setChavesCifradas({
         gemini: chaveEstaCifrada(geminiParaGravar),
@@ -189,6 +198,9 @@ export default function AiConfigTab() {
         anthropic: chaveEstaCifrada(anthropicParaGravar),
         deepseek: chaveEstaCifrada(deepseekParaGravar),
       });
+
+      setDiagnostico(null);
+      setTestResult(null);
 
       // Force update standard env configs to support legacy route check
       localStorage.setItem("supabase_route_ai", "false"); // Use local router since it has custom keys

@@ -135,6 +135,9 @@ const MODEL_CACHE_TTL_MS = 10 * 60_000;
 
 const userConfigCache = new Map<string, Record<string, string>>();
 const lastVerifiedProviderKey = new Map<string, string>();
+const lastWorkingModelByKey = new Map<string, string>();
+const modelCooldownMap = new Map<string, number>();
+const MODEL_COOLDOWN_MS = 2 * 60_000;
 
 interface UploadSession {
   name: string;
@@ -497,13 +500,14 @@ export function normalizeServerGeminiModel(model?: string | null): string {
     !clean ||
     clean.startsWith("gemini-1.") ||
     clean.startsWith("gemini-2.0") ||
-    clean.startsWith("gemini-2.5") ||
+    clean.startsWith("gemini-3.5") ||
+    clean.startsWith("gemini-3.8") ||
     clean === "gemini-flash-latest" ||
     clean === "gemini-flash-lite-latest" ||
     clean === "gemini-pro" ||
     clean === "gemini-pro-latest"
   ) {
-    return "gemini-3.5-flash-lite";
+    return "gemini-3.1-flash-lite";
   }
   return clean;
 }
@@ -529,8 +533,9 @@ function scoreGeminiModel(name: string): number {
     n.includes("computer-use") ||
     n.includes("gemma") ||
     n.startsWith("gemini-1.") ||
-    n === "gemini-2.5-flash-lite" ||
-    n.startsWith("gemini-2.5-flash-lite-") ||
+    n.startsWith("gemini-2.0") ||
+    n.startsWith("gemini-3.5") ||
+    n.startsWith("gemini-3.8") ||
     n === "gemini-flash-latest" ||
     n === "gemini-flash-lite-latest" ||
     n === "gemini-pro-latest" ||
@@ -540,23 +545,21 @@ function scoreGeminiModel(name: string): number {
   ) {
     return -1;
   }
-  if (n === "gemini-3.5-flash-lite") return 200;
-  if (n === "gemini-3.5-flash") return 195;
-  if (n === "gemini-3.1-flash-lite") return 192;
+  if (n === "gemini-2.5-flash") return 215;
+  if (n === "gemini-2.5-flash-lite") return 210;
+  if (n === "gemini-3.1-flash-lite") return 205;
+  if (n === "gemini-4-hydrogen") return 200;
+  if (n === "gemini-3-flash") return 195;
   if (n === "gemini-3.1-flash-lite-preview") return 190;
-  if (n === "gemini-3-flash-preview" || n === "gemini-3-flash") return 188;
-  if (n === "gemini-3.8-flash-lite") return 186;
-  if (n === "gemini-3.8-flash") return 185;
-  if (n === "gemini-4-hydrogen") return 182;
+  if (n === "gemini-3-flash-preview") return 185;
+  if (n.startsWith("gemini-2.5-flash")) return 180;
   if (n.startsWith("gemini-3") && n.includes("flash-lite")) return 178;
   if (n.startsWith("gemini-3") && n.includes("flash")) return 175;
-  if (n === "gemini-2.5-flash") return 140;
-  if (n === "gemini-2.0-flash") return 130;
-  if (n === "gemini-2.0-flash-lite") return 125;
-  if (n.includes("flash-lite")) return 120;
-  if (n.includes("flash")) return 115;
-  if (n === "gemini-3.5-pro" || n === "gemini-3.1-pro-preview" || n === "gemini-4-neon") return 105;
-  if (n.includes("pro")) return 95;
+  if (n.includes("flash-lite")) return 165;
+  if (n.includes("flash")) return 160;
+  if (n === "gemini-2.5-pro") return 155;
+  if (n === "gemini-3.1-pro-preview" || n === "gemini-4-neon") return 150;
+  if (n.includes("pro")) return 120;
   return 10;
 }
 
@@ -598,39 +601,79 @@ async function discoverServerGeminiModels(apiKey: string): Promise<string[] | nu
   }
 }
 
-function chooseServerGeminiChain(preferredModel: string, discovered: string[] | null): string[] {
+function isModelInCooldown(apiKey: string, modelName: string): boolean {
+  const key = `${apiKey}:${modelName}`;
+  const until = modelCooldownMap.get(key);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownMap.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function chooseServerGeminiChain(
+  preferredModel: string,
+  discovered: string[] | null,
+  apiKey = ""
+): string[] {
   const normPreferred = normalizeServerGeminiModel(preferredModel);
+  const lastWorking = apiKey ? lastWorkingModelByKey.get(apiKey) : undefined;
   const defaults = [
+    ...(lastWorking ? [lastWorking] : []),
     normPreferred,
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview",
-    "gemini-3.8-flash",
     "gemini-4-hydrogen",
-  ];
+    "gemini-2.5-pro",
+    "gemini-3.1-pro-preview",
+  ].filter(Boolean);
 
   if (!discovered || discovered.length === 0) {
-    return Array.from(new Set(defaults)).slice(0, 8);
+    const uniqueDefaults = Array.from(new Set(defaults));
+    if (!apiKey) return uniqueDefaults.slice(0, 8);
+    const ready = uniqueDefaults.filter((m) => !isModelInCooldown(apiKey, m));
+    const cooling = uniqueDefaults.filter((m) => isModelInCooldown(apiKey, m));
+    return [...ready, ...cooling].slice(0, 8);
   }
 
   const chain: string[] = [];
-  if (normPreferred && discovered.includes(normPreferred)) {
+  if (lastWorking && discovered.includes(lastWorking)) {
+    chain.push(lastWorking);
+  }
+  if (normPreferred && discovered.includes(normPreferred) && !chain.includes(normPreferred)) {
     chain.push(normPreferred);
   }
   for (const m of discovered) {
-    if (chain.length >= 8) break;
+    if (chain.length >= 10) break;
     if (!chain.includes(m)) chain.push(m);
   }
-  if (!chain.includes("gemini-3.5-flash-lite")) {
-    chain.unshift("gemini-3.5-flash-lite");
+
+  if (!apiKey) {
+    return chain.slice(0, 8);
   }
-  for (const d of defaults) {
-    if (chain.length >= 8) break;
-    if (!chain.includes(d)) chain.push(d);
-  }
-  return chain.slice(0, 8);
+  const ready = chain.filter((m) => !isModelInCooldown(apiKey, m));
+  const cooling = chain.filter((m) => isModelInCooldown(apiKey, m));
+  return [...ready, ...cooling].slice(0, 8);
+}
+
+export function isOverloadOr503Error(err: any): boolean {
+  const status = Number(err?.status || 0);
+  if (status === 503 || status === 500 || status === 502 || status === 504) return true;
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("503") ||
+    msg.includes("unavailable") ||
+    msg.includes("overloaded") ||
+    msg.includes("high demand") ||
+    msg.includes("internal error") ||
+    msg.includes("backend error") ||
+    msg.includes("deadline_exceeded") ||
+    msg.includes("service temporarily")
+  );
 }
 
 export function cleanAndParseJsonServer(text: string): any {
@@ -1270,67 +1313,68 @@ async function resolveServerAiConfig(rawAiConfig?: any, authHeader?: string): Pr
     }
   };
 
-  // 1. Client plaintext key
-  if (rawKey && rawKey.length > 10 && !estaCriptografado(rawKey)) {
+  // 1. Client plaintext key: when the user explicitly sends a valid key from the client,
+  // update server caches immediately and use ONLY this key so stale/exhausted keys never interfere.
+  const hasExplicitClientKey = Boolean(rawKey && rawKey.length > 10 && !estaCriptografado(rawKey));
+  if (hasExplicitClientKey) {
     addCandidateKey(rawKey);
+    lastVerifiedProviderKey.set(provider, rawKey);
     if (userId) {
       const existing = userConfigCache.get(userId) || {};
       existing[provider] = rawKey;
       userConfigCache.set(userId, existing);
     }
-  }
+  } else {
+    // 2. Server in-memory cache for this authenticated user
+    if (userId && userConfigCache.has(userId)) {
+      const cachedUserKeys = userConfigCache.get(userId)!;
+      addCandidateKey(cachedUserKeys[provider]);
+    }
 
-  // 2. Server in-memory cache for this authenticated user
-  if (userId && userConfigCache.has(userId)) {
-    const cachedUserKeys = userConfigCache.get(userId)!;
-    addCandidateKey(cachedUserKeys[provider]);
-  }
-
-  // 3. Query Supabase configuracoes_usuario for this authenticated user
-  let dbModel = "";
-  if (token && userId) {
-    try {
-      const resp = await fetch(
-        `${SUPABASE_URL_DEFAULT.replace(/\/+$/, "")}/rest/v1/configuracoes_usuario?select=*&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
-        {
-          headers: {
-            apikey: SUPABASE_ANON_KEY_DEFAULT,
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
+    // 3. Query Supabase configuracoes_usuario for this authenticated user
+    if (token && userId) {
+      try {
+        const resp = await fetch(
+          `${SUPABASE_URL_DEFAULT.replace(/\/+$/, "")}/rest/v1/configuracoes_usuario?select=*&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+          {
+            headers: {
+              apikey: SUPABASE_ANON_KEY_DEFAULT,
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+          }
+        );
+        if (resp.ok) {
+          const rows: any[] = await resp.json();
+          if (rows && rows.length > 0) {
+            const row = descriptografarConfiguracao(rows[0], masterSecret);
+            const keyMap: Record<string, string> = {
+              gemini: String(row.gemini_key || "").trim(),
+              openai: String(row.openai_key || "").trim(),
+              anthropic: String(row.anthropic_key || "").trim(),
+              deepseek: String(row.deepseek_key || "").trim(),
+            };
+            addCandidateKey(keyMap[provider]);
+          }
         }
-      );
-      if (resp.ok) {
-        const rows: any[] = await resp.json();
-        if (rows && rows.length > 0) {
-          const row = descriptografarConfiguracao(rows[0], masterSecret);
-          const keyMap: Record<string, string> = {
-            gemini: String(row.gemini_key || "").trim(),
-            openai: String(row.openai_key || "").trim(),
-            anthropic: String(row.anthropic_key || "").trim(),
-            deepseek: String(row.deepseek_key || "").trim(),
-          };
-          addCandidateKey(keyMap[provider]);
-          dbModel = String(row[`${provider}_model`] || "");
-        }
+      } catch {
+        // ignore DB lookup failure
       }
-    } catch {
-      // ignore DB lookup failure
+    }
+
+    // 4. Last verified working key for this provider on this server instance
+    addCandidateKey(lastVerifiedProviderKey.get(provider));
+
+    // 5. Environment variables on the server
+    if (provider === "gemini") {
+      addCandidateKey(process.env.GEMINI_API_KEY);
+      addCandidateKey(process.env.VITE_GEMINI_API_KEY);
+    } else if (provider === "openai") {
+      addCandidateKey(process.env.OPENAI_API_KEY);
+    } else if (provider === "deepseek") {
+      addCandidateKey(process.env.DEEPSEEK_API_KEY);
     }
   }
-
-  // 4. Environment variables on the server
-  if (provider === "gemini") {
-    addCandidateKey(process.env.GEMINI_API_KEY);
-    addCandidateKey(process.env.VITE_GEMINI_API_KEY);
-  } else if (provider === "openai") {
-    addCandidateKey(process.env.OPENAI_API_KEY);
-  } else if (provider === "deepseek") {
-    addCandidateKey(process.env.DEEPSEEK_API_KEY);
-  }
-
-  // 5. Last verified working key for this provider on this server instance
-  addCandidateKey(lastVerifiedProviderKey.get(provider));
 
   if (candidateKeys.length === 0) {
     return null;
@@ -1338,8 +1382,8 @@ async function resolveServerAiConfig(rawAiConfig?: any, authHeader?: string): Pr
 
   const chosenModel =
     provider === "gemini"
-      ? normalizeServerGeminiModel(rawAiConfig?.model || dbModel)
-      : String(rawAiConfig?.model || dbModel || "");
+      ? normalizeServerGeminiModel(rawAiConfig?.model)
+      : String(rawAiConfig?.model || "");
 
   return {
     provider,
@@ -1502,13 +1546,14 @@ async function runServerLLMCall(params: {
       }
 
       const discovered = await discoverServerGeminiModels(cleanKey);
-      const modelsToTry = chooseServerGeminiChain(aiConfig.model, discovered);
+      const modelsToTry = chooseServerGeminiChain(aiConfig.model, discovered, cleanKey);
 
       const tried = new Set<string>();
       const queue = [...modelsToTry];
       let compactionTierIndex = 0;
       let nonTokenQuotaFailures = 0;
-      const MAX_QUOTA_ROTATIONS = 3;
+      let overloadFailures = 0;
+      const MAX_QUOTA_ROTATIONS = 4;
 
       while (queue.length > 0) {
         const modelName = queue.shift()!;
@@ -1529,6 +1574,8 @@ async function runServerLLMCall(params: {
 
           if (response?.text) {
             lastVerifiedProviderKey.set("gemini", cleanKey);
+            lastWorkingModelByKey.set(cleanKey, modelName);
+            modelCooldownMap.delete(`${cleanKey}:${modelName}`);
             return sanitizeServerAiText(response.text);
           }
         } catch (err: any) {
@@ -1576,20 +1623,6 @@ async function runServerLLMCall(params: {
             break;
           }
 
-          // General rate-limit / RPM 429: rotate up to 3 distinct models, never spam all 8
-          if (
-            err?.status === 429 ||
-            errMsg.includes("429") ||
-            errLower.includes("resource_exhausted") ||
-            errLower.includes("quota")
-          ) {
-            nonTokenQuotaFailures++;
-            if (nonTokenQuotaFailures >= MAX_QUOTA_ROTATIONS) {
-              break;
-            }
-            continue;
-          }
-
           // Self-heal if Google's 404 error recommends a replacement model ("Please update your code to use models/<name>")
           const suggestedMatch = errMsg.match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
           if (suggestedMatch && suggestedMatch[1]) {
@@ -1599,23 +1632,116 @@ async function runServerLLMCall(params: {
             }
           }
 
-          if (responseSchema && (err?.status === 400 || errMsg.includes("400"))) {
+          // 503 / Overloaded / 500 Backend error handling:
+          // 1. Place the congested model in temporary cooldown so subsequent calls skip it
+          // 2. If jsonMode was active, immediately try the same model in plain text mode (since strict JSON mode on large prompts often causes 503/500 on preview models while text mode works just like /api/chat)
+          // 3. Compact the payload slightly for the next model in the chain
+          if (isOverloadOr503Error(err)) {
+            overloadFailures++;
+            modelCooldownMap.set(`${cleanKey}:${modelName}`, Date.now() + MODEL_COOLDOWN_MS);
+
+            if (jsonMode) {
+              try {
+                const plainConfig: any = {};
+                if (systemInstruction) plainConfig.systemInstruction = systemInstruction;
+                const plainResp = await ai.models.generateContent({
+                  model: modelName,
+                  contents: activeContents,
+                  ...(Object.keys(plainConfig).length > 0 ? { config: plainConfig } : {}),
+                });
+                if (plainResp?.text) {
+                  lastVerifiedProviderKey.set("gemini", cleanKey);
+                  lastWorkingModelByKey.set(cleanKey, modelName);
+                  modelCooldownMap.delete(`${cleanKey}:${modelName}`);
+                  return sanitizeServerAiText(plainResp.text);
+                }
+              } catch (plainErr: any) {
+                lastError = plainErr;
+              }
+            }
+
+            if (compactionTierIndex < PROGRESSIVE_COMPACTION_TIERS.length) {
+              const nextBudget = PROGRESSIVE_COMPACTION_TIERS[compactionTierIndex++];
+              const res = compactGeminiContentsForBudget(activeContents, nextBudget);
+              if (res.didCompact) {
+                console.warn(
+                  `[Gemini 503 Auto-Recovery] Modelo ${modelName} sobrecarregado; compactando payload para ~${res.totalCharsAfter} chars antes de tentar próximo modelo...`
+                );
+                activeContents = res.contents;
+              }
+            }
+            continue;
+          }
+
+          // General rate-limit / RPM 429: rotate across up to MAX_QUOTA_ROTATIONS distinct models
+          if (
+            err?.status === 429 ||
+            errMsg.includes("429") ||
+            errLower.includes("resource_exhausted") ||
+            errLower.includes("quota")
+          ) {
+            nonTokenQuotaFailures++;
+            modelCooldownMap.set(`${cleanKey}:${modelName}`, Date.now() + 60_000);
+            if (nonTokenQuotaFailures >= MAX_QUOTA_ROTATIONS) {
+              break;
+            }
+            continue;
+          }
+
+          if ((responseSchema || jsonMode) && (err?.status === 400 || errMsg.includes("400"))) {
             try {
               const fallbackConfig: any = {};
               if (systemInstruction) fallbackConfig.systemInstruction = systemInstruction;
-              if (jsonMode) fallbackConfig.responseMimeType = "application/json";
               const responseNoSchema = await ai.models.generateContent({
                 model: modelName,
                 contents: activeContents,
-                config: fallbackConfig,
+                ...(Object.keys(fallbackConfig).length > 0 ? { config: fallbackConfig } : {}),
               });
               if (responseNoSchema?.text) {
                 lastVerifiedProviderKey.set("gemini", cleanKey);
+                lastWorkingModelByKey.set(cleanKey, modelName);
                 return sanitizeServerAiText(responseNoSchema.text);
               }
             } catch (retryErr: any) {
               lastError = retryErr;
             }
+          }
+        }
+      }
+
+      // Final 503 recovery pass: if every model in the first pass returned 503/overload,
+      // wait briefly (1s), ensure content is compacted to 45k chars, and try the top 2 models in plain text mode (identical to /api/chat).
+      if (overloadFailures > 0 && !tokenLimitExhausted) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const compactedRes = compactGeminiContentsForBudget(activeContents, 45_000);
+        if (compactedRes.didCompact) {
+          activeContents = compactedRes.contents;
+        }
+        const recoveryModels = Array.from(
+          new Set([
+            lastWorkingModelByKey.get(cleanKey),
+            ...(discovered || []),
+            ...modelsToTry,
+          ].filter((m): m is string => Boolean(m)))
+        ).slice(0, 3);
+
+        for (const recModel of recoveryModels) {
+          try {
+            const plainConfig: any = {};
+            if (systemInstruction) plainConfig.systemInstruction = systemInstruction;
+            const recResp = await ai.models.generateContent({
+              model: recModel,
+              contents: activeContents,
+              ...(Object.keys(plainConfig).length > 0 ? { config: plainConfig } : {}),
+            });
+            if (recResp?.text) {
+              lastVerifiedProviderKey.set("gemini", cleanKey);
+              lastWorkingModelByKey.set(cleanKey, recModel);
+              modelCooldownMap.delete(`${cleanKey}:${recModel}`);
+              return sanitizeServerAiText(recResp.text);
+            }
+          } catch (recErr: any) {
+            lastError = recErr;
           }
         }
       }
@@ -1957,6 +2083,11 @@ app.post("/api/user-config", async (req, res) => {
       ["anthropic", String(linha.anthropic_key || "").trim()],
       ["deepseek", String(linha.deepseek_key || "").trim()],
     ];
+    // Reset discovery and cooldown caches whenever user saves/updates keys so new keys take effect immediately
+    modelDiscoveryCache.clear();
+    modelCooldownMap.clear();
+    lastWorkingModelByKey.clear();
+
     for (const [prov, k] of providerKeyMap) {
       if (k && k.length > 10 && !estaCriptografado(k)) {
         userCached[prov] = k;
@@ -2033,7 +2164,7 @@ const handleAiStatus = async (req: express.Request, res: express.Response) => {
   if (serverAi.provider === "gemini") {
     const disponiveis = await discoverServerGeminiModels(serverAi.apiKey);
     const normModel = normalizeServerGeminiModel(serverAi.model);
-    const cadeia = chooseServerGeminiChain(normModel, disponiveis);
+    const cadeia = chooseServerGeminiChain(normModel, disponiveis, serverAi.apiKey);
     const servido = disponiveis ? disponiveis.includes(normModel) : null;
     return res.json({
       configured: true,
@@ -2636,14 +2767,15 @@ app.post("/api/analyze-edital", async (req, res) => {
       }
     }
 
+    const effectiveEditalCharBudget = Math.min(DEFAULT_DOCUMENT_CHAR_BUDGET, 110_000);
     const textInputBudget =
       allFiles.length > 0
-        ? Math.min(40_000, Math.floor(DEFAULT_DOCUMENT_CHAR_BUDGET * 0.25))
-        : DEFAULT_DOCUMENT_CHAR_BUDGET;
+        ? Math.min(35_000, Math.floor(effectiveEditalCharBudget * 0.25))
+        : effectiveEditalCharBudget;
     const safeTextInput = rawTextInput.trim()
       ? compactTextForTokenBudget(rawTextInput, textInputBudget, "Texto do Edital").text
       : "";
-    const attachmentsBudget = Math.max(40_000, DEFAULT_DOCUMENT_CHAR_BUDGET - safeTextInput.length);
+    const attachmentsBudget = Math.max(35_000, effectiveEditalCharBudget - safeTextInput.length);
 
     const preparedFiles = await prepareAttachmentParts(allFiles, attachmentsBudget);
     if (preparedFiles.length === 0 && !safeTextInput.trim()) {
