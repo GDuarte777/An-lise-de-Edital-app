@@ -1306,8 +1306,34 @@ export function definirDisputaNoCalendarioLocal(id: string, noCalendario: boolea
   }
 }
 
+export function lerDisputasVerificadasLocal(): Set<string> {
+  try {
+    const raw = localStorage.getItem("aip_disputas_verificadas");
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter(Boolean).map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export function definirDisputaVerificadaNoStorage(id: string, verificado: boolean): void {
+  try {
+    const set = lerDisputasVerificadasLocal();
+    if (verificado) {
+      set.add(id);
+    } else {
+      set.delete(id);
+    }
+    localStorage.setItem("aip_disputas_verificadas", JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function mapDisputaFromDb(item: any) {
   const foraDoCalendario = lerDisputasForaDoCalendario();
+  const verificadas = lerDisputasVerificadasLocal();
   const id = item.id;
   const dbNoCalendario =
     typeof item.no_calendario === "boolean"
@@ -1316,6 +1342,11 @@ export function mapDisputaFromDb(item: any) {
         ? item.noCalendario
         : undefined;
   const noCalendario = dbNoCalendario !== undefined ? dbNoCalendario : !foraDoCalendario.has(id);
+  const dbVerificado =
+    typeof item.verificado === "boolean"
+      ? item.verificado
+      : undefined;
+  const verificado = dbVerificado !== undefined ? dbVerificado : verificadas.has(id);
 
   return {
     id,
@@ -1333,14 +1364,18 @@ export function mapDisputaFromDb(item: any) {
     status: item.status || "Agendada",
     observacoes: item.observacoes || "",
     linkPNCP: item.link_pncp || item.linkPNCP || "",
-    noCalendario
+    noCalendario,
+    verificado
   };
 }
 
 export async function saveDisputaToSupabase(item: any): Promise<{ success: boolean; message: string }> {
-  // Always persist the user's calendar inclusion preference locally immediately
+  // Always persist the user's calendar inclusion and verification preference locally immediately
   if (item?.id) {
     definirDisputaNoCalendarioLocal(item.id, item.noCalendario !== false);
+    if (typeof item.verificado === "boolean") {
+      definirDisputaVerificadaNoStorage(item.id, item.verificado);
+    }
   }
   const client = getSupabaseClient();
   if (!client) return { success: false, message: "Supabase não configurado." };
@@ -1358,6 +1393,9 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
     if (item.id !== recordId) {
       item.id = recordId;
       definirDisputaNoCalendarioLocal(recordId, item.noCalendario !== false);
+      if (typeof item.verificado === "boolean") {
+        definirDisputaVerificadaNoStorage(recordId, item.verificado);
+      }
     }
 
     const parseNum = (val: any) => {

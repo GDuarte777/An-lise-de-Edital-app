@@ -347,6 +347,38 @@ describe("CalendarTab — disputa existente", () => {
     const salvoLocal = JSON.parse(localStorage.getItem("aip_disputas_sheet") || "[]");
     expect(salvoLocal.some((r: any) => r.id === "disputa-para-apagar")).toBe(false);
   });
+
+  it("permite alternar o botão on/off entre Não Verificado e Verificado no card da disputa no calendário", async () => {
+    banco.linhas = [
+      {
+        ...existente,
+        id: "disp-estudo-1",
+        orgao: "Prefeitura para Estudo",
+      },
+    ];
+    render(<CalendarTab />);
+
+    fireEvent.click(await screen.findByTitle(/Ver disputas deste dia/i));
+    const diaDialogo = await screen.findByRole("dialog");
+
+    const btnNaoVerificado = within(diaDialogo).getByRole("button", { name: /^Não Verificado$/i });
+    expect(btnNaoVerificado.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(btnNaoVerificado);
+
+    const btnVerificado = await within(diaDialogo).findByRole("button", { name: /^Verificado$/i });
+    expect(btnVerificado.getAttribute("aria-pressed")).toBe("true");
+
+    await waitFor(() => {
+      const verificadas = JSON.parse(localStorage.getItem("aip_disputas_verificadas") || "[]");
+      expect(verificadas).toContain("disp-estudo-1");
+    });
+
+    // Clicar novamente desmarca e volta para Não Verificado
+    fireEvent.click(btnVerificado);
+    expect(await within(diaDialogo).findByRole("button", { name: /^Não Verificado$/i })).toBeDefined();
+  });
 });
+
 
 

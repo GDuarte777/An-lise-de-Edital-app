@@ -207,6 +207,7 @@ export interface DisputaRow {
   observacoes?: string; // Anotações / Estratégia
   linkPNCP?: string; // Link direto do edital/contratação no PNCP
   noCalendario?: boolean; // Controla se a disputa deve aparecer no Calendário (default: true quando agendada)
+  verificado?: boolean; // Controla se o usuário já estudou/verificou esta disputa (default: false)
 }
 
 // Bloco de Notas — pastas e notas são texto do próprio usuário, sem nada

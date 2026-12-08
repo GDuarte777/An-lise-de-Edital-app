@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays, ChevronLeft, ChevronRight, ExternalLink, Filter, Landmark, AlertCircle, CalendarPlus,
-  Plus, Pencil, Trash2, Link2, MessageSquarePlus, CalendarX, Sparkles, FileText
+  Plus, Pencil, Trash2, Link2, MessageSquarePlus, CalendarX, Sparkles, FileText, CheckCircle
 } from "lucide-react";
 import { DisputaRow, DisputaStatus, DisputaStatusType, EditalAnalysis } from "../types";
 import {
@@ -32,6 +32,8 @@ import {
   marcarDisputaExcluida,
   lerDisputasExcluidas,
   mesclarDisputasComPendentesLocais,
+  lerDisputasVerificadas,
+  definirDisputaVerificadaLocal,
 } from "../utils/disputaSync";
 import { baixarIcsDeDisputas, contarDisputasExportaveis } from "../utils/icsExport";
 import { useEditalHistory } from "../utils/editalHistory";
@@ -62,6 +64,7 @@ interface CalendarTabProps {
   onExternalStatusFilterChange?: (newFilter: string) => void;
   onExternalStatusChange?: (id: string, newStatus: DisputaStatus) => void;
   onExternalToggleCalendario?: (id: string) => void;
+  onExternalToggleVerificado?: (id: string) => void;
   onExternalDeleteDisputa?: (id: string) => Promise<void> | void;
   onVerDossie?: (row: DisputaRow) => void;
   disputasComDossie?: Set<string>;
@@ -122,6 +125,7 @@ export default function CalendarTab({
   onExternalStatusFilterChange,
   onExternalStatusChange,
   onExternalToggleCalendario,
+  onExternalToggleVerificado,
   onExternalDeleteDisputa,
   onVerDossie,
   disputasComDossie,
@@ -143,6 +147,7 @@ export default function CalendarTab({
     const saved = localStorage.getItem("aip_disputas_sheet");
     const foraDoCalendario = lerDisputasForaDoCalendario();
     const excluidas = lerDisputasExcluidas();
+    const verificadas = lerDisputasVerificadas();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -151,7 +156,8 @@ export default function CalendarTab({
             .filter((r: any) => r?.id && !excluidas.has(r.id))
             .map((r: any) => ({
               ...r,
-              noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id)
+              noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id),
+              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id))
             }));
         }
       } catch (e) {
@@ -353,6 +359,31 @@ export default function CalendarTab({
         if (r.id === id) {
           const updated = { ...r, noCalendario: false };
           saveDisputaToSupabase(updated).catch(() => {});
+          return updated;
+        }
+        return r;
+      });
+      localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+      return next;
+    });
+    window.dispatchEvent(new Event("aip_sync_disputas"));
+  };
+
+  const handleToggleVerificado = (id: string) => {
+    if (onExternalToggleVerificado) {
+      onExternalToggleVerificado(id);
+      return;
+    }
+    marcarDisputaPendenteSync(id);
+    setDisputas(prev => {
+      const next = prev.map(r => {
+        if (r.id === id) {
+          const novoValor = !r.verificado;
+          definirDisputaVerificadaLocal(id, novoValor);
+          const updated = { ...r, verificado: novoValor };
+          saveDisputaToSupabase(updated)
+            .then(res => { if (res?.success) limparDisputaPendenteSync(id); })
+            .catch(() => {});
           return updated;
         }
         return r;
@@ -690,7 +721,9 @@ export default function CalendarTab({
             {disputasSemData.map((row) => (
               <div
                 key={row.id}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2"
+                className={`flex items-center justify-between gap-2 rounded-lg border bg-card px-2.5 py-2 ${
+                  row.verificado ? "border-emerald-500/40 bg-emerald-500/[0.02]" : "border-border"
+                }`}
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -708,6 +741,33 @@ export default function CalendarTab({
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(row.verificado)}
+                    onClick={() => handleToggleVerificado(row.id)}
+                    title={
+                      row.verificado
+                        ? "Disputa já estudada/verificada — clique para desmarcar"
+                        : "Disputa ainda não estudada — clique para marcar como Verificado"
+                    }
+                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition ${
+                      row.verificado
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                        : "border-border bg-muted/60 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    }`}
+                  >
+                    {row.verificado ? (
+                      <>
+                        <CheckCircle className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span>Verificado</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="h-2 w-2 shrink-0 rounded-full border border-current opacity-60" />
+                        <span>Não Verificado</span>
+                      </>
+                    )}
+                  </button>
                   {onVerDossie && (
                     <Button
                       type="button"
@@ -864,9 +924,9 @@ export default function CalendarTab({
                         key={row.id}
                         className="truncate rounded px-1 py-0.5 text-[9px] font-semibold"
                         style={{ backgroundColor: getStatusColor(row.status), color: getContrastTextColor(getStatusColor(row.status)) }}
-                        title={`${row.orgao} — ${row.dataHoraDisputa}`}
+                        title={`${row.verificado ? "[Verificado] " : ""}${row.orgao} — ${row.dataHoraDisputa}`}
                       >
-                        {row.orgao}
+                        {row.verificado ? `✓ ${row.orgao}` : row.orgao}
                       </span>
                     ))}
                     {events.length > 2 && (
@@ -902,21 +962,59 @@ export default function CalendarTab({
           ) : (
             <div className="flex flex-col gap-2">
               {upcomingDisputas.map(({ row, date }) => (
-                <button
+                <div
                   key={row.id}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelectedDay(date)}
-                  className="flex min-w-0 flex-col gap-1 rounded-lg border border-border p-2 text-left transition hover:border-primary/40"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedDay(date);
+                    }
+                  }}
+                  className={`flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-lg border p-2 text-left transition hover:border-primary/40 ${
+                    row.verificado ? "border-emerald-500/40 bg-emerald-500/[0.02]" : "border-border"
+                  }`}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: getStatusColor(row.status) }} />
-                    <span className="truncate text-xs font-semibold">{row.orgao || "Órgão não informado"}</span>
+                  <div className="flex min-w-0 items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: getStatusColor(row.status) }} />
+                      <span className="truncate text-xs font-semibold">{row.orgao || "Órgão não informado"}</span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={Boolean(row.verificado)}
+                      onClick={(e) => { e.stopPropagation(); handleToggleVerificado(row.id); }}
+                      title={
+                        row.verificado
+                          ? "Disputa já estudada/verificada — clique para desmarcar"
+                          : "Disputa ainda não estudada — clique para marcar como Verificado"
+                      }
+                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                        row.verificado
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                          : "border-border bg-muted/60 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                      }`}
+                    >
+                      {row.verificado ? (
+                        <>
+                          <CheckCircle className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <span>Verificado</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="h-2 w-2 shrink-0 rounded-full border border-current opacity-60" />
+                          <span>Não Verificado</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 pl-3.5">
                     <span className="font-mono text-[10px] text-success">{row.dataHoraDisputa}</span>
                     <DisputaDateTag value={row.dataHoraDisputa} className="px-1.5 py-0 text-[9px]" />
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           )}
@@ -939,34 +1037,65 @@ export default function CalendarTab({
             {selectedDayEvents.map(row => (
               <div
                 key={row.id}
-                className="min-w-0 max-w-full space-y-2 overflow-hidden rounded-xl border border-border bg-card/60 p-3 sm:p-3.5"
+                className={`min-w-0 max-w-full space-y-2 overflow-hidden rounded-xl border bg-card/60 p-3 sm:p-3.5 ${
+                  row.verificado ? "border-emerald-500/40 bg-emerald-500/[0.02]" : "border-border"
+                }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <p className="min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-foreground">
                     {row.orgao || "Órgão não informado"}
                   </p>
-                  <select
-                    value={row.status}
-                    onChange={(e) => handleAlterarStatusInterno(row.id, e.target.value as DisputaStatus)}
-                    style={{
-                      backgroundColor: getStatusColor(row.status),
-                      color: getContrastTextColor(getStatusColor(row.status)),
-                      borderColor: getStatusColor(row.status)
-                    }}
-                    title="Alterar status desta disputa"
-                    className="shrink-0 cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-bold focus:outline-none"
-                  >
-                    {!sortedStatusTypes.some(s => s.label === row.status) && row.status && (
-                      <option value={row.status} className="bg-popover text-popover-foreground">
-                        {row.status}
-                      </option>
-                    )}
-                    {sortedStatusTypes.map(s => (
-                      <option key={s.id} value={s.label} className="bg-popover text-popover-foreground">
-                        {s.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-pressed={Boolean(row.verificado)}
+                      onClick={() => handleToggleVerificado(row.id)}
+                      title={
+                        row.verificado
+                          ? "Disputa já estudada/verificada — clique para desmarcar"
+                          : "Disputa ainda não estudada — clique para marcar como Verificado"
+                      }
+                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                        row.verificado
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                          : "border-border bg-muted/60 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                      }`}
+                    >
+                      {row.verificado ? (
+                        <>
+                          <CheckCircle className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <span>Verificado</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="h-2.5 w-2.5 shrink-0 rounded-full border border-current opacity-60" />
+                          <span>Não Verificado</span>
+                        </>
+                      )}
+                    </button>
+                    <select
+                      value={row.status}
+                      onChange={(e) => handleAlterarStatusInterno(row.id, e.target.value as DisputaStatus)}
+                      style={{
+                        backgroundColor: getStatusColor(row.status),
+                        color: getContrastTextColor(getStatusColor(row.status)),
+                        borderColor: getStatusColor(row.status)
+                      }}
+                      title="Alterar status desta disputa"
+                      className="shrink-0 cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-bold focus:outline-none"
+                    >
+                      {!sortedStatusTypes.some(s => s.label === row.status) && row.status && (
+                        <option value={row.status} className="bg-popover text-popover-foreground">
+                          {row.status}
+                        </option>
+                      )}
+                      {sortedStatusTypes.map(s => (
+                        <option key={s.id} value={s.label} className="bg-popover text-popover-foreground">
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 {row.numeroLicitacao && (

@@ -100,7 +100,7 @@ export function formatarDataPncp(date: Date): string {
 
 export type EndpointContratacao = "publicacao" | "proposta";
 
-export type StatusBuscaPncp = "todos" | "recebendo_proposta" | "propostas_encerradas" | "encerradas";
+export type StatusBuscaPncp = "abertas" | "todos" | "recebendo_proposta" | "propostas_encerradas" | "encerradas";
 
 /** Normaliza texto para comparação sem diferenciar acentos ou maiúsculas. */
 export function normalizarTextoBuscaPncp(valor: string | null | undefined): string {
@@ -109,6 +109,45 @@ export function normalizarTextoBuscaPncp(valor: string | null | undefined): stri
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .trim();
+}
+
+export function ehContratacaoAbertaPncp(item: any, agoraMs = Date.now()): boolean {
+  if (!item || typeof item !== "object") return false;
+  if (item.cancelado === true) return false;
+
+  const situacao = normalizarTextoBuscaPncp(
+    item.situacaoCompraNome || item.situacao_nome || item.situacao || ""
+  );
+  if (
+    situacao &&
+    /\b(encerrad[ao]s?|cancelad[ao]s?|revogad[ao]s?|anulad[ao]s?|suspens[ao]s?|homologad[ao]s?|concluid[ao]s?|fracassad[ao]s?|desert[ao]s?)\b/.test(
+      situacao
+    )
+  ) {
+    return false;
+  }
+
+  const homologado = Number(
+    item.valorTotalHomologado ?? item.valor_total_homologado ?? item.valorHomologadoRaw ?? 0
+  );
+  if (Number.isFinite(homologado) && homologado > 0) {
+    return false;
+  }
+
+  const rawFim =
+    item.dataEncerramentoProposta ||
+    item.data_encerramento_proposta ||
+    item.data_fim_recebimento_propostas ||
+    item.data_fim_vigencia ||
+    "";
+  if (rawFim) {
+    const fimMs = Date.parse(String(rawFim));
+    if (Number.isFinite(fimMs) && fimMs < agoraMs) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export interface ParametrosConsulta {
@@ -174,10 +213,10 @@ export interface ParametrosBuscaIndexadaPncp {
 export function montarQueryBuscaIndexadaPncp(p: ParametrosBuscaIndexadaPncp): string {
   const pagina = Math.max(1, p.pagina ?? 1);
   const tamPagina = Math.min(100, Math.max(10, p.tamanhoPagina ?? 20));
-  const status: StatusBuscaPncp =
-    p.status === "recebendo_proposta" ||
-    p.status === "propostas_encerradas" ||
-    p.status === "encerradas"
+  const statusApi =
+    p.status === "abertas" || p.status === "recebendo_proposta"
+      ? "recebendo_proposta"
+      : p.status === "propostas_encerradas" || p.status === "encerradas"
       ? p.status
       : "todos";
 
@@ -186,7 +225,7 @@ export function montarQueryBuscaIndexadaPncp(p: ParametrosBuscaIndexadaPncp): st
     ordenacao: "-data",
     pagina: String(pagina),
     tam_pagina: String(tamPagina),
-    status,
+    status: statusApi,
   });
 
   const termos = [p.q?.trim(), p.municipio && !/^\d+$/.test(p.municipio.trim()) ? p.municipio.trim() : ""]

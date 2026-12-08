@@ -11,6 +11,7 @@ import { Badge } from "./ui/badge";
 import { Checkbox } from "./ui/checkbox";
 import {
   classificarFormatoDocumentoPncp,
+  ehContratacaoAbertaPncp,
   normalizarTextoBuscaPncp,
   parseNumeroControlePNCP,
   type StatusBuscaPncp,
@@ -177,7 +178,7 @@ export default function RadarOportunidadesTab({
   const [selectedUfs, setSelectedUfs] = useState<string[]>([]); // Default empty = All UFs (Brasil)
   const [selectedModalidades, setSelectedModalidades] = useState<string[]>([]);
   const [selectedFontes, setSelectedFontes] = useState<string[]>([]);
-  const [statusFiltro, setStatusFiltro] = useState<StatusBuscaPncp>("todos");
+  const [statusFiltro, setStatusFiltro] = useState<StatusBuscaPncp>("abertas");
   const [valorMin, setValorMin] = useState<string>("");
   const [valorMax, setValorMax] = useState<string>("");
   const [periodDays, setPeriodDays] = useState<number>(90);
@@ -322,7 +323,7 @@ export default function RadarOportunidadesTab({
   // Clear all filters (envia snapshot zerado diretamente, sem depender de closure antiga)
   const handleResetFilters = () => {
     fecharTodosOsSeletores();
-    if (statusFiltro !== "todos" || periodDays !== 90) {
+    if (statusFiltro !== "abertas" || periodDays !== 90) {
       skipNextAutoFetchRef.current = true;
     }
     setKeyword("");
@@ -331,7 +332,7 @@ export default function RadarOportunidadesTab({
     setSelectedUfs([]);
     setSelectedModalidades([]);
     setSelectedFontes([]);
-    setStatusFiltro("todos");
+    setStatusFiltro("abertas");
     setValorMin("");
     setValorMax("");
     setPeriodDays(90);
@@ -345,7 +346,7 @@ export default function RadarOportunidadesTab({
       selectedUfs: [],
       selectedModalidades: [],
       selectedFontes: [],
-      statusFiltro: "todos",
+      statusFiltro: "abertas",
       valorMin: "",
       valorMax: "",
       periodDays: 90,
@@ -493,8 +494,12 @@ export default function RadarOportunidadesTab({
           };
         });
 
-        // Client-side filtering for value ranges if provided (mantém itens cujo preço ainda está carregando)
+        // Client-side filtering for open status and value ranges if provided
         let filtered = mapped;
+        if ((statusAtivo === "abertas" || statusAtivo === "recebendo_proposta") && !linkFiltroAtivo) {
+          filtered = filtered.filter((i) => ehContratacaoAbertaPncp(i));
+        }
+
         const minV = parseFloat(valorMinAtivo);
         const maxV = parseFloat(valorMaxAtivo);
 
@@ -579,6 +584,9 @@ export default function RadarOportunidadesTab({
 
               setResults((prev) => {
                 let atualizados = prev.map(atualizarCard);
+                if ((statusAtivo === "abertas" || statusAtivo === "recebendo_proposta") && !linkFiltroAtivo) {
+                  atualizados = atualizados.filter((i) => ehContratacaoAbertaPncp(i));
+                }
                 if (!isNaN(minV) && minV > 0) {
                   atualizados = atualizados.filter((i) => i.precoCarregando || i.valorEstimadoRaw >= minV);
                 }
@@ -1663,10 +1671,11 @@ export default function RadarOportunidadesTab({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="todos">Todas as Publicadas (Abertas e Encerradas)</SelectItem>
+                  <SelectItem value="abertas">Todas Públicas (Abertas)</SelectItem>
                   <SelectItem value="recebendo_proposta">Recebendo Propostas (Em Aberto)</SelectItem>
                   <SelectItem value="propostas_encerradas">Em Julgamento / Propostas Encerradas</SelectItem>
                   <SelectItem value="encerradas">Encerradas</SelectItem>
+                  <SelectItem value="todos">Todas as Publicadas (Abertas e Encerradas)</SelectItem>
                 </SelectContent>
               </Select>
             </div>

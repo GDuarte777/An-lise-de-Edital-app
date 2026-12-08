@@ -112,25 +112,62 @@ export function marcarDisputaExcluida(id: string): void {
   }
 }
 
+const VERIFICADAS_STORAGE_KEY = "aip_disputas_verificadas";
+
+export function lerDisputasVerificadas(): Set<string> {
+  try {
+    const raw = localStorage.getItem(VERIFICADAS_STORAGE_KEY);
+    if (!raw) return new Set<string>();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter(Boolean).map(String)) : new Set<string>();
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function definirDisputaVerificadaLocal(id: string, verificado: boolean): void {
+  const strId = String(id || "").trim();
+  if (!strId) return;
+  try {
+    const set = lerDisputasVerificadas();
+    if (verificado) {
+      set.add(strId);
+    } else {
+      set.delete(strId);
+    }
+    localStorage.setItem(VERIFICADAS_STORAGE_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function mesclarDisputasComPendentesLocais(
   dbRows: DisputaRow[],
   localRows: DisputaRow[]
 ): { rows: DisputaRow[]; pendentesReenviar: DisputaRow[]; excluidasNoBanco: string[] } {
   const excluidasIds = lerDisputasExcluidas();
   const pendentesIds = lerDisputasPendentesSync();
+  const verificadasIds = lerDisputasVerificadas();
 
   const excluidasNoBanco = dbRows
     .map((r) => r.id)
     .filter((id) => Boolean(id) && excluidasIds.has(id));
 
-  const dbFiltradas = dbRows.filter((r) => !excluidasIds.has(r.id));
+  const aplicarVerificado = (r: DisputaRow): DisputaRow => ({
+    ...r,
+    verificado: typeof r.verificado === "boolean" ? r.verificado : verificadasIds.has(r.id),
+  });
+
+  const dbFiltradas = dbRows
+    .filter((r) => !excluidasIds.has(r.id))
+    .map(aplicarVerificado);
 
   if (pendentesIds.size === 0 || localRows.length === 0) {
     return { rows: dbFiltradas, pendentesReenviar: [], excluidasNoBanco };
   }
 
   const localById = new Map(
-    localRows.filter((r) => !excluidasIds.has(r.id)).map((r) => [r.id, r])
+    localRows.filter((r) => !excluidasIds.has(r.id)).map((r) => [r.id, aplicarVerificado(r)])
   );
   const dbIds = new Set(dbFiltradas.map((r) => r.id));
   const pendentesReenviar: DisputaRow[] = [];
@@ -152,10 +189,12 @@ export function mesclarDisputasComPendentesLocais(
       pendentesIds.has(localRow.id) &&
       !dbIds.has(localRow.id)
     ) {
-      merged.unshift(localRow);
-      pendentesReenviar.push(localRow);
+      const normalizada = aplicarVerificado(localRow);
+      merged.unshift(normalizada);
+      pendentesReenviar.push(normalizada);
     }
   }
 
   return { rows: merged, pendentesReenviar, excluidasNoBanco };
 }
+

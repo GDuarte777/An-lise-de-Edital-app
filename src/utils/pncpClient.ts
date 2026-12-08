@@ -4,6 +4,7 @@ import {
   PNCP_MODALIDADES,
   chaveContratacao,
   classificarFormatoDocumentoPncp,
+  ehContratacaoAbertaPncp,
   escolherArquivosPrincipaisEdital,
   formatarDataPncp,
   montarQueryBuscaIndexadaPncp,
@@ -666,6 +667,10 @@ export async function buscarContratacoesPncp(
           });
         }
 
+        if (params.status === "abertas" || params.status === "recebendo_proposta") {
+          normalizados = normalizados.filter((i: any) => ehContratacaoAbertaPncp(i));
+        }
+
         // Aplica imediatamente preços já em cache e marca os pendentes para a fila progressiva
         const enriquecidos = aplicarCachePrecosContratacoesPncp(normalizados);
 
@@ -687,7 +692,7 @@ export async function buscarContratacoesPncp(
 
   // 2ª Camada: API Oficial de Consulta (/api/consulta/v1/contratacoes/...) direto do navegador
   try {
-    const endpoint = params.status === "recebendo_proposta" ? "proposta" : "publicacao";
+    const endpoint = params.status === "recebendo_proposta" || params.status === "abertas" ? "proposta" : "publicacao";
     const hoje = new Date();
     const inicio = new Date();
     inicio.setDate(hoje.getDate() - (params.periodDays || 90));
@@ -766,12 +771,16 @@ export async function buscarContratacoesPncp(
         );
       }
 
+      if (params.status === "abertas" || params.status === "recebendo_proposta") {
+        agregados = agregados.filter((i) => ehContratacaoAbertaPncp(i));
+      }
+
       agregados.sort((a, b) =>
         String(b.dataPublicacaoPncp || "").localeCompare(String(a.dataPublicacaoPncp || ""))
       );
 
       const totalFinal =
-        q || municipio || selectedUfs.length > 1 || selectedFontes.length > 0
+        q || municipio || selectedUfs.length > 1 || selectedFontes.length > 0 || params.status === "abertas"
           ? agregados.length
           : Math.max(agregados.length, totalEstimado);
       const fatia = aplicarCachePrecosContratacoesPncp(agregados.slice(0, pageSize));
@@ -797,7 +806,7 @@ export async function buscarContratacoesPncp(
   if (q) queryParams.set("q", q);
   if (municipio) queryParams.set("municipio", municipio);
   queryParams.set("status", params.status);
-  queryParams.set("fonte", params.status === "recebendo_proposta" ? "proposta" : "publicacao");
+  queryParams.set("fonte", params.status === "recebendo_proposta" || params.status === "abertas" ? "proposta" : "publicacao");
   queryParams.set("periodDays", String(params.periodDays || 90));
   queryParams.set("pagina", String(pageNum));
   queryParams.set("tamanhoPagina", String(pageSize));

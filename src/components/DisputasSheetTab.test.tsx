@@ -21,6 +21,20 @@ vi.mock("../utils/supabaseClient", () => ({
   lerDisputasForaDoCalendario: vi.fn(() => new Set<string>()),
 }));
 
+vi.mock("./ui/popover", () => ({
+  Popover: ({ children }: any) => <div>{children}</div>,
+  PopoverTrigger: ({ children }: any) => <div>{children}</div>,
+  PopoverContent: ({ children }: any) => <div>{children}</div>,
+}));
+
+vi.mock("./ui/dropdown-menu", () => ({
+  DropdownMenu: ({ children }: any) => <div>{children}</div>,
+  DropdownMenuTrigger: ({ children }: any) => <div>{children}</div>,
+  DropdownMenuContent: ({ children }: any) => <div>{children}</div>,
+  DropdownMenuItem: ({ children, onClick }: any) => <button type="button" onClick={onClick}>{children}</button>,
+  DropdownMenuSeparator: () => <hr />,
+}));
+
 const MOCK_EDITAL: EditalAnalysis = {
   descricaoProduto: "Fornecimento de equipamentos médicos hospitalares",
   pontosPositivos: [],
@@ -151,4 +165,23 @@ describe("DisputasSheetTab — botão Ver Dossiê", () => {
       MOCK_EDITAL
     );
   });
+
+  it("permite marcar e desmarcar o botão Verificado / Não Verificado nos cards do Painel", () => {
+    render(<DisputasSheetTab />);
+
+    const botoesNaoVerificado = screen.getAllByRole("button", { name: /^Não Verificado$/i });
+    expect(botoesNaoVerificado.length).toBe(2);
+
+    fireEvent.click(botoesNaoVerificado[0]);
+
+    const botaoVerificado = screen.getByRole("button", { name: /^Verificado$/i });
+    expect(botaoVerificado.getAttribute("aria-pressed")).toBe("true");
+
+    const verificadas = JSON.parse(localStorage.getItem("aip_disputas_verificadas") || "[]");
+    expect(verificadas).toContain("disp-com-dossie");
+
+    fireEvent.click(botaoVerificado);
+    expect(screen.getAllByRole("button", { name: /^Não Verificado$/i }).length).toBe(2);
+  });
 });
+

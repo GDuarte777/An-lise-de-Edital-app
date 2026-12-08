@@ -20,6 +20,8 @@ import {
   marcarDisputaExcluida,
   lerDisputasExcluidas,
   mesclarDisputasComPendentesLocais,
+  lerDisputasVerificadas,
+  definirDisputaVerificadaLocal,
 } from "../utils/disputaSync";
 import DisputaDateTag from "./DisputaDateTag";
 import CalendarTab from "./CalendarTab";
@@ -346,6 +348,7 @@ export default function DisputasSheetTab({
     const saved = localStorage.getItem("aip_disputas_sheet");
     const foraDoCalendario = lerDisputasForaDoCalendario();
     const excluidas = lerDisputasExcluidas();
+    const verificadas = lerDisputasVerificadas();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -354,7 +357,8 @@ export default function DisputasSheetTab({
             .filter((r: any) => r.id !== "disp-101" && !excluidas.has(String(r.id)))
             .map((r: any) => ({
               ...r,
-              noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id)
+              noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id),
+              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id))
             }));
         }
       } catch (e) {
@@ -1221,6 +1225,38 @@ export default function DisputasSheetTab({
     );
   };
 
+  // Toggle whether a dispute has been studied / verified by the user
+  const handleToggleVerificado = (id: string) => {
+    let novoValor = true;
+    let orgaoNome = "";
+    marcarDisputaPendenteSync(id);
+    setDisputas(prev => {
+      const next = prev.map(r => {
+        if (r.id === id) {
+          const atual = Boolean(r.verificado);
+          novoValor = !atual;
+          orgaoNome = r.orgao || r.numeroLicitacao || "Disputa";
+          definirDisputaVerificadaLocal(id, novoValor);
+          const updated = { ...r, verificado: novoValor };
+          saveDisputaToSupabase(updated)
+            .then(res => { if (res?.success) limparDisputaPendenteSync(id); })
+            .catch(e => console.warn("Erro ao atualizar status de verificação no Supabase:", e));
+          return updated;
+        }
+        return r;
+      });
+      localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+      return next;
+    });
+    window.dispatchEvent(new Event("aip_sync_disputas"));
+    showToast(
+      novoValor
+        ? `"${orgaoNome}" marcada como Verificado (estudada).`
+        : `"${orgaoNome}" marcada como Não Verificado.`,
+      novoValor ? "success" : "info"
+    );
+  };
+
   // Import all analyzed edital items directly into the spreadsheet and sync with Supabase
   const handleImportFromAnalyzedEditais = async () => {
     if (historyOptions.length === 0) {
@@ -1618,7 +1654,13 @@ export default function DisputasSheetTab({
             </Card>
           ) : (
             filteredDisputas.map((row, index) => (
-              <Card key={row.id} className="gap-0 p-3 transition hover:border-primary/30">
+              <Card
+                key={row.id}
+                className={cn(
+                  "gap-0 p-3 transition hover:border-primary/30",
+                  row.verificado && "border-emerald-500/40 bg-emerald-500/[0.02]"
+                )}
+              >
 
                 {/* Linha principal: posição, órgão, status e ações.
                     Em telas estreitas o nome do órgão ocupa a linha inteira. */}
@@ -1632,6 +1674,34 @@ export default function DisputasSheetTab({
                   >
                     {row.orgao || "Órgão não informado"}
                   </p>
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(row.verificado)}
+                    onClick={() => handleToggleVerificado(row.id)}
+                    title={
+                      row.verificado
+                        ? "Disputa já estudada/verificada — clique para desmarcar"
+                        : "Disputa ainda não estudada — clique para marcar como Verificado"
+                    }
+                    className={cn(
+                      "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-semibold transition",
+                      row.verificado
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                        : "border-border bg-muted/60 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    )}
+                  >
+                    {row.verificado ? (
+                      <>
+                        <CheckCircle className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span>Verificado</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="h-2.5 w-2.5 shrink-0 rounded-full border border-current opacity-60" />
+                        <span>Não Verificado</span>
+                      </>
+                    )}
+                  </button>
                   <select
                     value={row.status}
                     onChange={(e) => handleStatusChange(row.id, e.target.value as DisputaStatus)}
@@ -1985,7 +2055,35 @@ export default function DisputasSheetTab({
                             </button>
                           </div>
                         </div>
-                        <div className="flex items-center justify-end border-t border-border/60 pt-1.5">
+                        <div className="flex items-center gap-1.5 border-t border-border/60 pt-1.5">
+                          <button
+                            type="button"
+                            aria-pressed={Boolean(row.verificado)}
+                            onClick={(e) => { e.stopPropagation(); handleToggleVerificado(row.id); }}
+                            title={
+                              row.verificado
+                                ? "Disputa já estudada/verificada — clique para desmarcar"
+                                : "Disputa ainda não estudada — clique para marcar como Verificado"
+                            }
+                            className={cn(
+                              "inline-flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-semibold transition",
+                              row.verificado
+                                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                : "border-border bg-muted/60 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                            )}
+                          >
+                            {row.verificado ? (
+                              <>
+                                <CheckCircle className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                <span>Verificado</span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="h-2 w-2 shrink-0 rounded-full border border-current opacity-60" />
+                                <span>Não Verificado</span>
+                              </>
+                            )}
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); handleVerDossie(row); }}
@@ -1994,7 +2092,7 @@ export default function DisputasSheetTab({
                                 ? "Abrir Dossiê Executivo desta disputa"
                                 : "Sem Dossiê salvo — abrir Análise de Edital"
                             }
-                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-1 text-[10.5px] font-semibold text-primary transition hover:bg-primary/20"
+                            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-1 text-[10.5px] font-semibold text-primary transition hover:bg-primary/20"
                           >
                             <FileText className="h-3 w-3 shrink-0" />
                             <span>Ver Dossiê</span>
@@ -2038,6 +2136,7 @@ export default function DisputasSheetTab({
           onExternalStatusFilterChange={setStatusFilter}
           onExternalStatusChange={handleStatusChange}
           onExternalToggleCalendario={handleToggleCalendario}
+          onExternalToggleVerificado={handleToggleVerificado}
           onExternalDeleteDisputa={executarExclusaoDisputa}
           onVerDossie={handleVerDossie}
           disputasComDossie={disputasComDossie}

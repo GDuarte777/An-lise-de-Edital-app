@@ -19,6 +19,7 @@ import {
   PNCP_MAX_DURACAO_PADRAO_S,
   classificarStatusPncp,
   classificarFormatoDocumentoPncp,
+  ehContratacaoAbertaPncp,
 } from "./pncpQuery";
 
 describe("tamanho de página", () => {
@@ -234,11 +235,42 @@ describe("escolherArquivoEdital e escolherArquivosPrincipaisEdital", () => {
 });
 
 describe("montarQueryBuscaIndexadaPncp e normalizarItemBuscaIndexadaPncp", () => {
-  it("usa status=todos por padrão para exibir licitações abertas e encerradas", () => {
+  it("usa status=todos por padrão e mapeia status=abertas para recebendo_proposta", () => {
     const p = new URLSearchParams(montarQueryBuscaIndexadaPncp({ pagina: 1, tamanhoPagina: 20 }));
     expect(p.get("status")).toBe("todos");
     expect(p.get("tipos_documento")).toBe("edital");
     expect(p.get("ordenacao")).toBe("-data");
+
+    const abertas = new URLSearchParams(
+      montarQueryBuscaIndexadaPncp({ pagina: 1, tamanhoPagina: 20, status: "abertas" })
+    );
+    expect(abertas.get("status")).toBe("recebendo_proposta");
+  });
+
+  it("ehContratacaoAbertaPncp oculta encerradas, canceladas, homologadas e com prazo vencido", () => {
+    const refAgora = Date.parse("2026-12-08T12:00:00Z");
+    expect(
+      ehContratacaoAbertaPncp(
+        { situacaoCompraNome: "Divulgada no PNCP", dataEncerramentoProposta: "2026-12-20T10:00:00Z" },
+        refAgora
+      )
+    ).toBe(true);
+    expect(ehContratacaoAbertaPncp({ situacaoCompraNome: "Encerrada" }, refAgora)).toBe(false);
+    expect(ehContratacaoAbertaPncp({ situacaoCompraNome: "Cancelada" }, refAgora)).toBe(false);
+    expect(ehContratacaoAbertaPncp({ situacaoCompraNome: "Revogada" }, refAgora)).toBe(false);
+    expect(ehContratacaoAbertaPncp({ situacaoCompraNome: "Homologada" }, refAgora)).toBe(false);
+    expect(
+      ehContratacaoAbertaPncp(
+        { situacaoCompraNome: "Divulgada no PNCP", valorTotalHomologado: 45000 },
+        refAgora
+      )
+    ).toBe(false);
+    expect(
+      ehContratacaoAbertaPncp(
+        { situacaoCompraNome: "Divulgada no PNCP", dataEncerramentoProposta: "2026-12-01T10:00:00Z" },
+        refAgora
+      )
+    ).toBe(false);
   });
 
   it("normaliza item do índice /api/search/ para o formato da aplicação", () => {

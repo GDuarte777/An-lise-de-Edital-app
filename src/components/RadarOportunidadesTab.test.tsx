@@ -19,7 +19,7 @@ const pncpMock = vi.hoisted(() => ({
       modalidadeNome: "Pregão Eletrônico",
       situacaoCompraNome: "Divulgada no PNCP",
     },
-  ],
+  ] as any[],
   arquivos: [
     {
       sequencialDocumento: 1,
@@ -432,6 +432,48 @@ describe("RadarOportunidadesTab — filtros por estado e demais controles", () =
     expect(kwInput.value).toBe("Ar Condicionado");
     expect(pncpMock.chamadasBusca).toHaveLength(1);
     expect(scrollToSpy).toHaveBeenCalledWith(0, 640);
+  });
+
+  it("inicia com Todas Públicas (Abertas) por padrão e oculta contratações encerradas ou com prazo vencido", async () => {
+    const originalContratacoes = [...pncpMock.contratacoes];
+    pncpMock.contratacoes = [
+      {
+        ...originalContratacoes[0],
+        numeroControlePNCP: "00394460000141-1-000123/2026",
+        objetoCompra: "Licitação Aberta Válida",
+        situacaoCompraNome: "Divulgada no PNCP",
+        dataEncerramentoProposta: "2099-12-31T18:00:00",
+      },
+      {
+        ...originalContratacoes[0],
+        idContratacaoPNCP: "00394460000141-1-000999/2026",
+        numeroControlePNCP: "00394460000141-1-000999/2026",
+        sequencialCompra: 999,
+        objetoCompra: "Licitação Já Encerrada",
+        situacaoCompraNome: "Encerrada",
+      },
+      {
+        ...originalContratacoes[0],
+        idContratacaoPNCP: "00394460000141-1-000888/2026",
+        numeroControlePNCP: "00394460000141-1-000888/2026",
+        sequencialCompra: 888,
+        objetoCompra: "Licitação Prazo Vencido",
+        situacaoCompraNome: "Divulgada no PNCP",
+        dataEncerramentoProposta: "2020-01-01T10:00:00",
+      },
+    ];
+
+    try {
+      render(<RadarOportunidadesTab onSelectForAnalysis={vi.fn()} />);
+      await waitFor(() => expect(pncpMock.chamadasBusca).toHaveLength(1));
+
+      expect(pncpMock.chamadasBusca[0].status).toBe("abertas");
+      expect(await screen.findByText(/Licitação Aberta Válida/i)).toBeTruthy();
+      expect(screen.queryByText(/Licitação Já Encerrada/i)).toBeNull();
+      expect(screen.queryByText(/Licitação Prazo Vencido/i)).toBeNull();
+    } finally {
+      pncpMock.contratacoes = originalContratacoes;
+    }
   });
 });
 
