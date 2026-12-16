@@ -22,6 +22,8 @@ import {
   mesclarDisputasComPendentesLocais,
   lerDisputasVerificadas,
   definirDisputaVerificadaLocal,
+  lerDisputasAnalisadasPorIA,
+  ehDisputaAnalisadaPorIA,
 } from "../utils/disputaSync";
 import DisputaDateTag from "./DisputaDateTag";
 import CalendarTab from "./CalendarTab";
@@ -349,6 +351,7 @@ export default function DisputasSheetTab({
     const foraDoCalendario = lerDisputasForaDoCalendario();
     const excluidas = lerDisputasExcluidas();
     const verificadas = lerDisputasVerificadas();
+    const analisadasIa = lerDisputasAnalisadasPorIA();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -358,7 +361,8 @@ export default function DisputasSheetTab({
             .map((r: any) => ({
               ...r,
               noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id),
-              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id))
+              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id)),
+              analisadoPorIA: ehDisputaAnalisadaPorIA(r, analisadasIa),
             }));
         }
       } catch (e) {
@@ -1668,12 +1672,23 @@ export default function DisputasSheetTab({
                   <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                     {index + 1}
                   </span>
-                  <p
-                    className="order-3 w-full min-w-0 truncate text-sm font-semibold sm:order-none sm:w-auto sm:flex-1"
-                    title={row.orgao}
-                  >
-                    {row.orgao || "Órgão não informado"}
-                  </p>
+                  <div className="order-3 flex w-full min-w-0 items-center gap-2 sm:order-none sm:w-auto sm:flex-1">
+                    <p
+                      className="min-w-0 truncate text-sm font-semibold"
+                      title={row.orgao}
+                    >
+                      {row.orgao || "Órgão não informado"}
+                    </p>
+                    {ehDisputaAnalisadaPorIA(row) && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
+                        title="Disputa analisada automaticamente pelo Piloto Automático IA"
+                      >
+                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                        Analisado por IA
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     aria-pressed={Boolean(row.verificado)}
@@ -1975,13 +1990,24 @@ export default function DisputasSheetTab({
                         }`}
                       >
                         <div className="flex items-start justify-between gap-1">
-                          <p
-                            className="line-clamp-2 min-w-0 cursor-pointer text-[11px] font-semibold leading-snug"
-                            title={row.orgao}
-                            onClick={() => handleOpenEditModal(row)}
-                          >
-                            {row.orgao || "Órgão não informado"}
-                          </p>
+                          <div className="min-w-0 space-y-1">
+                            <p
+                              className="line-clamp-2 min-w-0 cursor-pointer text-[11px] font-semibold leading-snug"
+                              title={row.orgao}
+                              onClick={() => handleOpenEditModal(row)}
+                            >
+                              {row.orgao || "Órgão não informado"}
+                            </p>
+                            {ehDisputaAnalisadaPorIA(row) && (
+                              <span
+                                className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300"
+                                title="Disputa analisada automaticamente pelo Piloto Automático IA"
+                              >
+                                <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                                Analisado por IA
+                              </span>
+                            )}
+                          </div>
                           {/* Em telas sem hover (toque) as ações ficam sempre visíveis */}
                           <div className="flex shrink-0 items-center gap-0.5 transition lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100">
                             <Button

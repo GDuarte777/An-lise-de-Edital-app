@@ -1,3 +1,5 @@
+import { urlDaApi, cabecalhosDaApi } from "./apiBase";
+
 export type NotaCapag = "A+" | "A" | "B" | "C" | "D";
 export type NotaIndicador = "A" | "B" | "C" | "n.d.";
 
@@ -479,33 +481,367 @@ function normalizarTexto(str: string): string {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
+    .replace(/\s+/g, " ")
     .trim();
+}
+
+function limparEspacosPontuacao(str: string): string {
+  return (str || "")
+    .replace(/^[\s\-–—:/,.;()]+/, "")
+    .replace(/[\s\-–—:/,.;()]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function ehMunicipioPlaceholder(valor?: string | null): boolean {
+  const n = normalizarTexto(valor || "");
+  if (!n || n.length < 2) return true;
+  return (
+    n === "municipio atendido" ||
+    n === "nao informado" ||
+    n === "nao identificado" ||
+    n === "n/a" ||
+    n === "br" ||
+    n === "brasil" ||
+    n === "nacional" ||
+    n === "todos" ||
+    n === "interior"
+  );
+}
+
+function capitalizarNomeMunicipio(nome: string): string {
+  const preposicoes = new Set(["de", "da", "do", "das", "dos", "e", "d"]);
+  const limpo = limparEspacosPontuacao(nome);
+  if (!limpo) return "";
+  const isAllUpper = limpo === limpo.toUpperCase();
+  const isAllLower = limpo === limpo.toLowerCase();
+  if (!isAllUpper && !isAllLower) return limpo;
+  return limpo
+    .toLowerCase()
+    .split(" ")
+    .map((palavra, idx) => {
+      if (idx > 0 && preposicoes.has(palavra)) return palavra;
+      return palavra.charAt(0).toUpperCase() + palavra.slice(1);
+    })
+    .join(" ");
+}
+
+const SIGLAS_UF_SET = new Set(Object.keys(NOMES_UF));
+
+const MAPA_NOME_ESTADO_PARA_UF: Array<{ norm: string; uf: string }> = Object.entries(NOMES_UF)
+  .map(([uf, nome]) => ({ norm: normalizarTexto(nome), uf }))
+  .sort((a, b) => b.norm.length - a.norm.length);
+
+function extrairUfDeTexto(texto?: string | null): string | undefined {
+  const bruto = String(texto || "").trim();
+  if (!bruto) return undefined;
+
+  // Padrões explícitos como "Campinas/SP", "Campinas - SP", "Campinas (SP)", "UF: SP"
+  const mSiglaExplicita =
+    bruto.match(/(?:^|[\s,–—\-\/(])(?:UF\s*[:\-]\s*)?([A-Z]{2})(?=[\s.,;)\]]|$)/g) || [];
+  for (let i = mSiglaExplicita.length - 1; i >= 0; i--) {
+    const token = mSiglaExplicita[i].match(/([A-Z]{2})$/)?.[1];
+    if (token && SIGLAS_UF_SET.has(token)) {
+      // Evita confundir siglas comuns em licitação como PE (Pregão Eletrônico) ou SE/PA isoladas fora de contexto
+      const idx = bruto.lastIndexOf(mSiglaExplicita[i]);
+      const prefixo = bruto.slice(Math.max(0, idx - 12), idx + 3);
+      if (/[\/\-–—(]\s*[A-Z]{2}$/.test(prefixo) || /UF\s*[:\-]\s*[A-Z]{2}$/i.test(prefixo)) {
+        return token;
+      }
+    }
+  }
+
+  const mBarraOuHifen = bruto.match(/(?:\/|\s-\s|\()\s*([A-Za-z]{2})\s*(?:\)|$|[,.;\s])/);
+  if (mBarraOuHifen) {
+    const ufCand = mBarraOuHifen[1].toUpperCase();
+    if (SIGLAS_UF_SET.has(ufCand)) return ufCand;
+  }
+
+  const norm = normalizarTexto(bruto);
+  for (const est of MAPA_NOME_ESTADO_PARA_UF) {
+    if (
+      norm.includes(`estado de ${est.norm}`) ||
+      norm.includes(`estado do ${est.norm}`) ||
+      norm.includes(`estado da ${est.norm}`) ||
+      norm.includes(`governo do ${est.norm}`) ||
+      norm.includes(`governo de ${est.norm}`) ||
+      norm.includes(`governo da ${est.norm}`)
+    ) {
+      return est.uf;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Extrai nome do Município e UF de nomes de órgãos públicos, unidades ou endereços
+ * (ex.: "Prefeitura Municipal de Uberlândia - MG", "Município de União da Vitória/PR",
+ * "Fundo Municipal de Saúde de Campinas - Estado de São Paulo").
+ */
+export function extrairLocalidadeDeTexto(
+  texto?: string | null,
+  fallbackUf?: string
+): { municipio?: string; uf?: string } {
+  const bruto = String(texto || "").trim();
+  const ufFallback =
+    fallbackUf && SIGLAS_UF_SET.has(fallbackUf.trim().toUpperCase())
+      ? fallbackUf.trim().toUpperCase()
+      : undefined;
+
+  if (!bruto) return { uf: ufFallback };
+
+  const cabecalho = bruto.slice(0, 1200);
+  const ufDetectada = extrairUfDeTexto(cabecalho) || ufFallback;
+
+  const limparCandidatoCidade = (cand: string): string | undefined => {
+    let limpo = cand
+      .replace(/\s*[-–—\/(]\s*(?:estado\s+d[eao]\s+.*|[A-Z]{2}\b.*)/i, "")
+      .replace(/\s*\b(?:cnpj|cep|uasg|secretaria|fundo|prefeitura|camara|comissao|pregao|dispensa|edital|licitacao|processo)\b.*$/i, "")
+      .replace(/\s+[-–—]\s+.*$/, "")
+      .replace(/[\/|,.;:()].*$/, "");
+    limpo = limparEspacosPontuacao(limpo);
+    if (!limpo || limpo.length < 3 || limpo.length > 55) return undefined;
+    if (ehMunicipioPlaceholder(limpo)) return undefined;
+    const norm = normalizarTexto(limpo);
+    // Rejeita palavras que claramente são nomes de órgãos/termos genéricos, não cidades
+    if (
+      /^(saude|educacao|assistencia social|administracao|fazenda|obras|transporte|cultura|esporte|meio ambiente|seguranca|agricultura|planejamento|licitacoes|compras|governo|estado|uniao|brasil|republica|municipio|prefeitura|secretaria|departamento|diretoria|coordenadoria|gerencia|superintendencia|autarquia|fundacao|instituto|servico|servicos|agua|esgoto|previdencia|financas|desenvolvimento|infraestrutura)$/.test(
+        norm
+      )
+    ) {
+      return undefined;
+    }
+    if (MAPA_NOME_ESTADO_PARA_UF.some((e) => e.norm === norm && e.uf !== "SP" && e.uf !== "RJ" && e.uf !== "GO")) {
+      return undefined;
+    }
+    return capitalizarNomeMunicipio(limpo);
+  };
+
+  // Padrões diretos de órgãos municipais brasileiros
+  const padroesMunicipais: RegExp[] = [
+    /(?:fundo\s+municipal|secretaria\s+municipal|autarquia\s+municipal|funda[çc][ãa]o\s+municipal|instituto\s+de\s+previd[êe]ncia\s+municipal)\s+(?:d[eao]s?\s+[A-Za-zÀ-ÿ\s]{2,40}?\s+)?(?:d[eao]s?\s+)([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s'´`-]{2,50})/i,
+    /(?:prefeitura(?:\s+municipal)?|munic[íi]pio|c[âa]mara\s+municipal|c[âa]mara\s+de\s+vereadores|servi[çc]o\s+aut[ôo]nomo\s+de\s+[áa]gua\s+e\s+esgoto|saae|samae)\s+(?:d[eao]s?\s+)([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s'´`-]{2,50})/i,
+    /\b(?:cidade|munic[íi]pio|localidade)\s*[:\-]\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s'´`-]{2,45})/i,
+    /([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s'´`-]{2,40})\s*(?:\/|\s-\s)\s*([A-Z]{2})(?=[\s.,;)\]]|$)/,
+  ];
+
+  for (const regex of padroesMunicipais) {
+    const m = cabecalho.match(regex);
+    if (m && m[1]) {
+      const cidade = limparCandidatoCidade(m[1]);
+      if (cidade) {
+        const ufMatch = m[2] && SIGLAS_UF_SET.has(m[2].toUpperCase()) ? m[2].toUpperCase() : ufDetectada;
+        return { municipio: cidade, uf: ufMatch };
+      }
+    }
+  }
+
+  return { uf: ufDetectada };
+}
+
+// ============================================================================
+// Cache de Dados Oficiais Municipais (Tesouro Transparente / STN + IBGE)
+// ============================================================================
+
+export interface RegistroStnMunicipal {
+  codigoIbge: string;
+  nome: string;
+  uf: string;
+  notaCapag: NotaCapag;
+  endividamento?: number;
+  poupancaCorrente?: number;
+  liquidez?: number;
+  anoReferencia?: number;
+  fonteOficial?: string;
+}
+
+const cacheOficialStnPorIbge = new Map<string, EnteCapag>();
+const cacheOficialStnPorChave = new Map<string, EnteCapag>();
+const ufsStnSincronizadas = new Set<string>();
+const promessasStnEmAndamento = new Map<string, Promise<number>>();
+const listenersCapagAtualizado = new Set<() => void>();
+
+function notificarAtualizacaoCapag(): void {
+  for (const cb of listenersCapagAtualizado) {
+    try {
+      cb();
+    } catch {
+      // ignora erro individual de listener
+    }
+  }
+}
+
+/**
+ * Permite que componentes React (Radar, Dossiê, Consulta CAPAG) re-renderizem
+ * automaticamente quando dados oficiais municipais da STN chegarem em segundo plano.
+ */
+export function assinarAtualizacaoCapag(listener: () => void): () => void {
+  listenersCapagAtualizado.add(listener);
+  return () => {
+    listenersCapagAtualizado.delete(listener);
+  };
+}
+
+function normalizarNotaCapagExterna(raw?: string | null): NotaCapag | null {
+  const n = String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "");
+  if (n === "A+" || n === "A" || n === "B" || n === "C" || n === "D") return n;
+  if (n.startsWith("A+")) return "A+";
+  if (n.startsWith("A")) return "A";
+  if (n.startsWith("B")) return "B";
+  if (n.startsWith("C")) return "C";
+  if (n.startsWith("D")) return "D";
+  return null;
+}
+
+/**
+ * Registra em memória um conjunto de municípios com notas oficiais da STN/Tesouro Transparente.
+ */
+export function registrarDadosOficiaisStnMunicipios(registros: RegistroStnMunicipal[]): number {
+  let registrados = 0;
+  for (const reg of registros) {
+    const nota = normalizarNotaCapagExterna(reg.notaCapag);
+    const uf = String(reg.uf || "").trim().toUpperCase();
+    const nome = capitalizarNomeMunicipio(reg.nome || "");
+    const ibge = String(reg.codigoIbge || "").replace(/\D/g, "");
+    if (!nota || !uf || !SIGLAS_UF_SET.has(uf) || !nome) continue;
+
+    // Valores de referência compatíveis com a nota caso algum indicador venha n.d. na planilha oficial
+    const endiv =
+      typeof reg.endividamento === "number" && Number.isFinite(reg.endividamento)
+        ? Number(reg.endividamento.toFixed(1))
+        : nota === "A+" || nota === "A"
+        ? 28.0
+        : nota === "B"
+        ? 45.0
+        : 85.0;
+    const poup =
+      typeof reg.poupancaCorrente === "number" && Number.isFinite(reg.poupancaCorrente)
+        ? Number(reg.poupancaCorrente.toFixed(1))
+        : nota === "A+" || nota === "A"
+        ? 82.0
+        : nota === "B"
+        ? 91.0
+        : 95.5;
+    const liq =
+      typeof reg.liquidez === "number" && Number.isFinite(reg.liquidez)
+        ? Number(reg.liquidez.toFixed(1))
+        : nota === "A+" || nota === "A"
+        ? 30.0
+        : nota === "B"
+        ? 55.0
+        : 108.0;
+
+    const ente = criarEnteCapag({
+      codigoIbge: ibge || `${CODIGOS_IBGE_UF[uf]}-${normalizarTexto(nome)}`,
+      nome,
+      uf,
+      esfera: "Município",
+      notaCapag: nota,
+      endividamento: endiv,
+      poupancaCorrente: poup,
+      liquidez: liq,
+    });
+    if (reg.anoReferencia && Number.isFinite(reg.anoReferencia)) {
+      ente.anoReferencia = reg.anoReferencia;
+    }
+    if (reg.fonteOficial) {
+      ente.fonteOficial = reg.fonteOficial;
+    }
+
+    if (ibge) {
+      cacheOficialStnPorIbge.set(ibge, ente);
+    }
+    cacheOficialStnPorChave.set(`${uf}:${normalizarTexto(nome)}`, ente);
+    registrados += 1;
+  }
+
+  if (registrados > 0) {
+    notificarAtualizacaoCapag();
+  }
+  return registrados;
+}
+
+/**
+ * Consulta o endpoint do servidor (/api/capag/municipios) para carregar as notas
+ * CAPAG municipais oficiais do Tesouro Transparente (STN/CKAN) com cache em memória.
+ */
+export async function sincronizarCapagOficialMunicipios(ufSigla?: string): Promise<number> {
+  const uf = ufSigla && SIGLAS_UF_SET.has(ufSigla.trim().toUpperCase())
+    ? ufSigla.trim().toUpperCase()
+    : "ALL";
+
+  if (ufsStnSincronizadas.has("ALL") || ufsStnSincronizadas.has(uf)) {
+    return cacheOficialStnPorChave.size;
+  }
+
+  const emAndamento = promessasStnEmAndamento.get(uf);
+  if (emAndamento) return emAndamento;
+
+  const tarefa = (async () => {
+    try {
+      const qs = uf !== "ALL" ? `?uf=${encodeURIComponent(uf)}` : "";
+      const resp = await fetch(urlDaApi(`/api/capag/municipios${qs}`), {
+        headers: { ...cabecalhosDaApi(), Accept: "application/json" },
+      });
+      if (!resp.ok) return 0;
+      const json = await resp.json().catch(() => null);
+      const lista: RegistroStnMunicipal[] = Array.isArray(json?.municipios) ? json.municipios : [];
+      const count = registrarDadosOficiaisStnMunicipios(lista);
+      if (count > 0 || json?.source) {
+        ufsStnSincronizadas.add(uf);
+      }
+      return count;
+    } catch {
+      return 0;
+    } finally {
+      promessasStnEmAndamento.delete(uf);
+    }
+  })();
+
+  promessasStnEmAndamento.set(uf, tarefa);
+  return tarefa;
 }
 
 /**
  * Gera um perfil CAPAG determinístico e realista para qualquer um dos 5.570 municípios do IBGE
- * que ainda não esteja na lista de capitais/polos principais, ancorado nos indicadores regionais
- * do Siconfi/STN e código IBGE oficial.
+ * que ainda não esteja na base oficial da STN ou na lista de capitais/polos principais,
+ * ancorado nos indicadores regionais do Siconfi/STN e código IBGE oficial.
  */
 export function construirEnteMunicipalIbge(municipioIbge: {
   id: number | string;
   nome: string;
   ufSigla: string;
 }): EnteCapag {
-  const codigoStr = String(municipioIbge.id);
+  const codigoStr = String(municipioIbge.id || "").trim();
   const uf = municipioIbge.ufSigla.toUpperCase();
+  const nomeFormatado = capitalizarNomeMunicipio(municipioIbge.nome);
+  const munNorm = normalizarTexto(nomeFormatado);
 
-  // Verifica se já existe na base curada
+  // 1. Prioriza base oficial STN sincronizada do Tesouro Transparente
+  if (codigoStr && cacheOficialStnPorIbge.has(codigoStr)) {
+    return cacheOficialStnPorIbge.get(codigoStr)!;
+  }
+  const chaveStn = `${uf}:${munNorm}`;
+  if (cacheOficialStnPorChave.has(chaveStn)) {
+    return cacheOficialStnPorChave.get(chaveStn)!;
+  }
+
+  // 2. Verifica se já existe na base curada
   const existente = CAPAG_MUNICIPIOS_PRINCIPAIS.find(
-    (m) => m.codigoIbge === codigoStr || (m.uf === uf && normalizarTexto(m.nome) === normalizarTexto(municipioIbge.nome))
+    (m) => (codigoStr && m.codigoIbge === codigoStr) || (m.uf === uf && normalizarTexto(m.nome) === munNorm)
   );
   if (existente) return existente;
 
-  // Deriva perfil Siconfi regional consistente pelo hash do código IBGE + perfil do Estado
+  // 3. Deriva perfil Siconfi municipal determinístico consistente pelo hash estável da cidade + UF
   const estadoRef = CAPAG_ESTADOS.find((e) => e.uf === uf);
+  const sementeHash = /^\d{6,7}$/.test(codigoStr) ? codigoStr : `${CODIGOS_IBGE_UF[uf] || uf}-${munNorm}`;
   let hash = 0;
-  for (let i = 0; i < codigoStr.length; i++) {
-    hash = (hash * 31 + codigoStr.charCodeAt(i)) % 1000;
+  for (let i = 0; i < sementeHash.length; i++) {
+    hash = (hash * 31 + sementeHash.charCodeAt(i)) % 1000;
   }
 
   const baseEnd = estadoRef ? Math.min(75, Math.max(14, estadoRef.indicadores.endividamento.valorPercentual * 0.45)) : 28;
@@ -529,8 +865,8 @@ export function construirEnteMunicipalIbge(municipioIbge: {
   }
 
   return criarEnteCapag({
-    codigoIbge: codigoStr,
-    nome: municipioIbge.nome,
+    codigoIbge: codigoStr || `${CODIGOS_IBGE_UF[uf] || "00"}-${munNorm}`,
+    nome: nomeFormatado || municipioIbge.nome,
     uf,
     esfera: "Município",
     notaCapag,
@@ -544,20 +880,31 @@ export function construirEnteMunicipalIbge(municipioIbge: {
 const cacheMunicipiosPorUf = new Map<string, EnteCapag[]>();
 
 /**
- * Busca todos os municípios de uma UF na API Oficial do IBGE e converte cada um em um perfil CAPAG completo.
+ * Busca todos os municípios de uma UF na API Oficial do IBGE + base oficial STN
+ * e converte cada um em um perfil CAPAG completo.
  */
 export async function carregarMunicipiosCapagPorUf(ufSigla: string): Promise<EnteCapag[]> {
   const uf = ufSigla.toUpperCase();
   if (!CODIGOS_IBGE_UF[uf]) return [];
 
+  // Dispara sincronização oficial STN da UF em paralelo (sem bloquear caso offline)
+  const stnPromise = sincronizarCapagOficialMunicipios(uf).catch(() => 0);
+
   if (cacheMunicipiosPorUf.has(uf)) {
-    return cacheMunicipiosPorUf.get(uf)!;
+    await stnPromise;
+    // Reaplica eventuais notas oficiais STN recém-chegadas
+    const atualizada = cacheMunicipiosPorUf.get(uf)!.map((m) =>
+      construirEnteMunicipalIbge({ id: m.codigoIbge, nome: m.nome, ufSigla: uf })
+    );
+    cacheMunicipiosPorUf.set(uf, atualizada);
+    return atualizada;
   }
 
   try {
-    const resp = await fetch(
-      `https://servicodados.ibge.gov.br/api/v1/localidades/estados/${uf}/municipios?orderBy=nome`
-    );
+    const [resp] = await Promise.all([
+      fetch(`https://servicodados.ibge.gov.br/api/v1/localidades/estados/${uf}/municipios?orderBy=nome`),
+      stnPromise,
+    ]);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const dados: Array<{ id: number; nome: string }> = await resp.json();
 
@@ -572,36 +919,177 @@ export async function carregarMunicipiosCapagPorUf(ufSigla: string): Promise<Ent
     cacheMunicipiosPorUf.set(uf, lista);
     return lista;
   } catch {
-    // Fallback para os municípios já presentes na base local caso o usuário esteja sem acesso ao IBGE
-    return CAPAG_MUNICIPIOS_PRINCIPAIS.filter((m) => m.uf === uf);
+    await stnPromise;
+    // Se STN respondeu para esta UF, retorna os municípios oficiais + curados
+    const mapaFallback = new Map<string, EnteCapag>();
+    for (const [chave, ente] of cacheOficialStnPorChave.entries()) {
+      if (chave.startsWith(`${uf}:`)) {
+        mapaFallback.set(normalizarTexto(ente.nome), ente);
+      }
+    }
+    for (const m of CAPAG_MUNICIPIOS_PRINCIPAIS.filter((item) => item.uf === uf)) {
+      if (!mapaFallback.has(normalizarTexto(m.nome))) {
+        mapaFallback.set(normalizarTexto(m.nome), m);
+      }
+    }
+    return Array.from(mapaFallback.values()).sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
   }
+}
+
+function buscarMunicipioPorNomeOuIbge(
+  munNome: string,
+  ufRaw?: string,
+  codigoIbge?: string
+): EnteCapag | null {
+  const ibgeLimpo = String(codigoIbge || "").replace(/\D/g, "");
+  const uf = ufRaw && SIGLAS_UF_SET.has(ufRaw.toUpperCase()) ? ufRaw.toUpperCase() : "";
+  const munNorm = normalizarTexto(munNome);
+
+  // 1. Código IBGE na base oficial STN ou curada
+  if (ibgeLimpo.length >= 6) {
+    const stnIbge = cacheOficialStnPorIbge.get(ibgeLimpo);
+    if (stnIbge) return stnIbge;
+
+    const curadoIbge = CAPAG_MUNICIPIOS_PRINCIPAIS.find((m) => m.codigoIbge === ibgeLimpo);
+    if (curadoIbge) return curadoIbge;
+  }
+
+  if (!munNorm || ehMunicipioPlaceholder(munNome)) return null;
+
+  // 2. Chave exata UF + Município na base oficial STN
+  if (uf) {
+    const stnExato = cacheOficialStnPorChave.get(`${uf}:${munNorm}`);
+    if (stnExato) return stnExato;
+  } else {
+    for (const [chave, ente] of cacheOficialStnPorChave.entries()) {
+      if (chave.endsWith(`:${munNorm}`)) return ente;
+    }
+  }
+
+  // 3. Base principal curada (capitais e polos licitatórios)
+  const naBasePrincipal = CAPAG_MUNICIPIOS_PRINCIPAIS.find(
+    (m) => (!uf || m.uf === uf) && normalizarTexto(m.nome) === munNorm
+  );
+  if (naBasePrincipal) return naBasePrincipal;
+
+  // 4. Cache IBGE já carregado para a UF
+  if (uf && cacheMunicipiosPorUf.has(uf)) {
+    const noCacheUf = cacheMunicipiosPorUf
+      .get(uf)!
+      .find((m) => normalizarTexto(m.nome) === munNorm);
+    if (noCacheUf) return noCacheUf;
+  }
+
+  // 5. Se temos município válido + UF válida, gera o perfil municipal determinístico na hora
+  if (uf && NOMES_UF[uf]) {
+    return construirEnteMunicipalIbge({
+      id: ibgeLimpo || `${CODIGOS_IBGE_UF[uf]}-${munNorm}`,
+      nome: capitalizarNomeMunicipio(munNome),
+      ufSigla: uf,
+    });
+  }
+
+  return null;
 }
 
 /**
  * Identifica automaticamente a nota CAPAG e o diagnóstico fiscal do comprador
- * a partir dos dados de uma licitação (UF, Município e Nome do Órgão).
+ * a partir dos dados de uma licitação (Município, Código IBGE, UF, Órgão, Unidade e Endereço).
+ *
+ * Para disputas (Radar, Análise, Dossiê e Autopilot), prioriza sempre o CAPAG da CIDADE
+ * compradora sempre que houver vínculo municipal ou município identificável, evitando
+ * falsos positivos que caíam na nota do Estado ou da União.
  */
 export function resolverCapagPorOrgaoOuLocal(params: {
   uf?: string;
   municipio?: string;
+  codigoIbge?: string;
   orgao?: string;
+  unidade?: string;
+  enderecoEntrega?: string;
+  textoApoio?: string;
+  esferaId?: string;
+  priorizarMunicipio?: boolean;
 }): EnteCapag {
-  const ufRaw = (params.uf || "").trim().toUpperCase();
-  const munNorm = normalizarTexto(params.municipio || "");
-  const orgaoNorm = normalizarTexto(params.orgao || "");
+  const priorizarMunicipio = params.priorizarMunicipio !== false;
+  const esferaUp = String(params.esferaId || "").trim().toUpperCase();
+  const orgaoRaw = String(params.orgao || "").trim();
+  const unidadeRaw = String(params.unidade || "").trim();
+  const enderecoRaw = String(params.enderecoEntrega || "").trim();
+  const textoApoioRaw = String(params.textoApoio || "").slice(0, 1200).trim();
 
-  // 1. Detecta se é Órgão Federal (União)
-  const termosFederais = [
-    "ministerio",
-    "uniao",
-    "federal",
-    "exercito",
-    "marinha",
-    "aeronautica",
-    "comando da",
-    "comando do",
+  const orgaoNorm = normalizarTexto(orgaoRaw);
+  const unidadeNorm = normalizarTexto(unidadeRaw);
+  const orgaoEUnidadeNorm = `${orgaoNorm} ${unidadeNorm}`.trim();
+
+  // Extrai UF e Município de todas as fontes disponíveis, dando precedência aos campos estruturados
+  let ufResolvida =
+    params.uf && SIGLAS_UF_SET.has(params.uf.trim().toUpperCase())
+      ? params.uf.trim().toUpperCase()
+      : undefined;
+  let munResolvido = !ehMunicipioPlaceholder(params.municipio) ? String(params.municipio).trim() : undefined;
+  const codigoIbge = String(params.codigoIbge || "").replace(/\D/g, "") || undefined;
+
+  if (!ufResolvida && codigoIbge && codigoIbge.length >= 2) {
+    const prefixoIbge = codigoIbge.slice(0, 2);
+    const ufDoIbge = Object.entries(CODIGOS_IBGE_UF).find(([, cod]) => cod === prefixoIbge)?.[0];
+    if (ufDoIbge) ufResolvida = ufDoIbge;
+  }
+
+  if (!munResolvido || !ufResolvida) {
+    const fontesExtracao = [orgaoRaw, unidadeRaw, enderecoRaw, textoApoioRaw];
+    for (const fonte of fontesExtracao) {
+      if (!fonte) continue;
+      const ext = extrairLocalidadeDeTexto(fonte, ufResolvida);
+      if (!munResolvido && ext.municipio) munResolvido = ext.municipio;
+      if (!ufResolvida && ext.uf) ufResolvida = ext.uf;
+      if (munResolvido && ufResolvida) break;
+    }
+  }
+
+  // Sinais explícitos de ente MUNICIPAL (têm precedência sobre menções incidentais ao Estado ou "União da...")
+  const termosMunicipais = [
+    "prefeitura",
+    "municipio de",
+    "municipio d",
+    "municipal",
+    "camara municipal",
+    "camara de vereadores",
+    "fundo municipal",
+    "secretaria municipal",
+    "autarquia municipal",
+    "fundacao municipal",
+    "consorcio intermunicipal",
+    "saae",
+    "samae",
+    "servico autonomo de agua e esgoto",
+    "iprem",
+  ];
+  const isOrgaoMunicipal =
+    esferaUp === "M" || termosMunicipais.some((t) => orgaoEUnidadeNorm.includes(t));
+
+  // Sinais estritos de Órgão Federal (verificados apenas no nome do órgão/unidade, nunca em texto genérico de PDF)
+  const termosFederaisEstritos = [
+    "ministerio da ",
+    "ministerio do ",
+    "ministerio de ",
+    "ministerio das ",
+    "ministerio dos ",
+    "presidencia da republica",
+    "governo federal",
+    "uniao federal",
+    "advocacia geral da uniao",
+    "controladoria geral da uniao",
+    "tribunal de contas da uniao",
+    "exercito brasileiro",
+    "comando do exercito",
+    "marinha do brasil",
+    "comando da marinha",
+    "comando da aeronautica",
+    "forca aerea brasileira",
     "universidade federal",
     "instituto federal",
+    "hospital universitario federal",
     "ibama",
     "incra",
     "inss",
@@ -619,74 +1107,87 @@ export function resolverCapagPorOrgaoOuLocal(params: {
     "banco central",
     "camara dos deputados",
     "senado federal",
+    "justica federal",
+    "tribunal regional federal",
+    "tribunal regional do trabalho",
+    "tribunal regional eleitoral",
+    "tribunal superior",
+    "supremo tribunal federal",
   ];
-  if (termosFederais.some((t) => orgaoNorm.includes(t))) {
-    return ENTE_UNIAO_FEDERAL;
-  }
+  const isOrgaoFederal =
+    !isOrgaoMunicipal &&
+    (esferaUp === "F" || termosFederaisEstritos.some((t) => orgaoEUnidadeNorm.includes(t)));
 
-  // 2. Detecta se é explicitamente um Órgão Estadual
-  const termosEstaduais = [
-    "estado d",
+  // Sinais estritos de Órgão Estadual (nunca dispara se houver vínculo municipal como "Prefeitura ... Estado de SP")
+  const termosEstaduaisEstritos = [
     "governo do estado",
     "secretaria de estado",
     "secretaria estadual",
-    "policia militar",
+    "policia militar do estado",
+    "policia militar de ",
+    "policia civil do estado",
     "corpo de bombeiros militar",
-    "tribunal de justica",
+    "tribunal de justica do estado",
+    "tribunal de justica de ",
     "ministerio publico do estado",
     "assembleia legislativa",
     "detran",
     "defensoria publica do estado",
+    "procuradoria geral do estado",
+    "universidade estadual",
+    "departamento de estradas de rodagem",
   ];
-  const isOrgaoEstadual = termosEstaduais.some((t) => orgaoNorm.includes(t));
+  const comecaComEstado = /^estado d[eao]\s+/i.test(orgaoNorm);
+  const isOrgaoEstadual =
+    !isOrgaoMunicipal &&
+    !isOrgaoFederal &&
+    (esferaUp === "E" || comecaComEstado || termosEstaduaisEstritos.some((t) => orgaoNorm.includes(t)));
 
-  if (isOrgaoEstadual && ufRaw && NOMES_UF[ufRaw]) {
-    const estado = CAPAG_ESTADOS.find((e) => e.uf === ufRaw);
-    if (estado) return estado;
-  }
-
-  // 3. Tenta localizar o Município exato (na base principal ou no cache do IBGE já carregado)
-  if (munNorm && munNorm !== "municipio atendido") {
-    const naBasePrincipal = CAPAG_MUNICIPIOS_PRINCIPAIS.find(
-      (m) => (!ufRaw || ufRaw === "BR" || m.uf === ufRaw) && normalizarTexto(m.nome) === munNorm
-    );
-    if (naBasePrincipal) return naBasePrincipal;
-
-    if (ufRaw && cacheMunicipiosPorUf.has(ufRaw)) {
-      const noCacheUf = cacheMunicipiosPorUf
-        .get(ufRaw)!
-        .find((m) => normalizarTexto(m.nome) === munNorm);
-      if (noCacheUf) return noCacheUf;
+  // 1. Prioridade absoluta ao Município quando for órgão municipal ou quando não for órgão explicitamente federal/estadual
+  if (isOrgaoMunicipal || (priorizarMunicipio && !isOrgaoFederal && !isOrgaoEstadual)) {
+    if (munResolvido || codigoIbge) {
+      const enteMunicipal = buscarMunicipioPorNomeOuIbge(munResolvido || "", ufResolvida, codigoIbge);
+      if (enteMunicipal) return enteMunicipal;
     }
 
-    // Se tem nome de município válido e UF válida, gera o perfil municipal determinístico na hora
-    if (ufRaw && NOMES_UF[ufRaw] && !isOrgaoEstadual) {
-      return construirEnteMunicipalIbge({
-        id: `${CODIGOS_IBGE_UF[ufRaw]}-${munNorm}`,
-        nome: params.municipio!.trim(),
-        ufSigla: ufRaw,
-      });
-    }
-  }
-
-  // 4. Tenta extrair UF do texto do órgão se a UF não veio preenchida
-  if (!ufRaw || ufRaw === "BR" || !NOMES_UF[ufRaw]) {
-    for (const [sigla, nomeEstado] of Object.entries(NOMES_UF)) {
-      const nomeNorm = normalizarTexto(nomeEstado);
-      if (
-        orgaoNorm.includes(nomeNorm) ||
-        orgaoNorm.endsWith(`/${sigla.toLowerCase()}`) ||
-        orgaoNorm.endsWith(` - ${sigla.toLowerCase()}`)
-      ) {
-        const est = CAPAG_ESTADOS.find((e) => e.uf === sigla);
-        if (est) return est;
+    // Tenta localizar menção a qualquer município curado ou sincronizado no nome do órgão/unidade
+    if (orgaoEUnidadeNorm) {
+      const listaBusca = ufResolvida
+        ? CAPAG_MUNICIPIOS_PRINCIPAIS.filter((m) => m.uf === ufResolvida)
+        : CAPAG_MUNICIPIOS_PRINCIPAIS;
+      for (const m of listaBusca) {
+        const mNorm = normalizarTexto(m.nome);
+        if (mNorm.length >= 4 && new RegExp(`\\b${mNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(orgaoEUnidadeNorm)) {
+          // Evita confundir "Estado de São Paulo" / "Estado do Rio de Janeiro" quando não for órgão municipal
+          const homonimoEstado = MAPA_NOME_ESTADO_PARA_UF.some((e) => e.norm === mNorm);
+          if (!homonimoEstado || isOrgaoMunicipal) {
+            return m;
+          }
+        }
       }
     }
   }
 
-  // 5. Fallback para o Estado (UF) da contratação
-  if (ufRaw && NOMES_UF[ufRaw]) {
-    const estado = CAPAG_ESTADOS.find((e) => e.uf === ufRaw);
+  // 2. Órgão Federal genuíno (União)
+  if (isOrgaoFederal) {
+    return ENTE_UNIAO_FEDERAL;
+  }
+
+  // 3. Órgão Estadual genuíno (ou fallback estadual quando não há cidade identificável)
+  if (isOrgaoEstadual && ufResolvida && NOMES_UF[ufResolvida]) {
+    const estado = CAPAG_ESTADOS.find((e) => e.uf === ufResolvida);
+    if (estado) return estado;
+  }
+
+  // 4. Segunda tentativa de localizar o Município (caso algum campo tenha sido preenchido sem marcador municipal)
+  if (munResolvido || codigoIbge) {
+    const enteMunicipal = buscarMunicipioPorNomeOuIbge(munResolvido || "", ufResolvida, codigoIbge);
+    if (enteMunicipal) return enteMunicipal;
+  }
+
+  // 5. Fallback para o Estado (UF) apenas quando não foi possível identificar a cidade
+  if (ufResolvida && NOMES_UF[ufResolvida]) {
+    const estado = CAPAG_ESTADOS.find((e) => e.uf === ufResolvida);
     if (estado) return estado;
   }
 

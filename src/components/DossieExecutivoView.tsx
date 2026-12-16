@@ -5,6 +5,8 @@ import {
   DossieParametroOficial,
   DossiePontoAtencao,
   DossieChecklistCategoria,
+  DossieSecaoPersonalizada,
+  DossieSecaoPersonalizadaTipo,
 } from "../types";
 import {
   TEMAS_DOSSIE,
@@ -12,8 +14,14 @@ import {
   gerarPdfDossieExecutivo,
   parseValorMonetario,
   formatarMoedaBR,
+  formatarTituloSecaoNumerada,
 } from "../utils/dossieExecutivo";
-import { resolverCapagPorOrgaoOuLocal, obterEstiloNotaCapag } from "../utils/capagData";
+import {
+  resolverCapagPorOrgaoOuLocal,
+  obterEstiloNotaCapag,
+  assinarAtualizacaoCapag,
+  sincronizarCapagOficialMunicipios,
+} from "../utils/capagData";
 import {
   FileDown,
   Edit3,
@@ -25,13 +33,16 @@ import {
   ExternalLink,
   Globe,
   ShieldAlert,
-  CheckCircle2,
   TrendingUp,
   Landmark,
   Coins,
-  Calendar,
   Sparkles,
   Palette,
+  ArrowUp,
+  ArrowDown,
+  Loader2,
+  Microscope,
+  AlertCircle,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -45,7 +56,16 @@ interface DossieExecutivoViewProps {
   uasg: string;
   dataHoraDisputa: string;
   onSaveEditalDossie: (updatedEdital: EditalAnalysis) => void;
-  onNavigateToCapag?: (params: { uf?: string; municipio?: string; orgao?: string }) => void;
+  onNavigateToCapag?: (params: {
+    uf?: string;
+    municipio?: string;
+    orgao?: string;
+    esfera?: "Município" | "Estado";
+  }) => void;
+  onDeepenDossie?: () => Promise<void>;
+  isDeepening?: boolean;
+  deepenError?: string | null;
+  deepenSuccess?: string | null;
 }
 
 /**
@@ -87,6 +107,10 @@ export default function DossieExecutivoView({
   dataHoraDisputa,
   onSaveEditalDossie,
   onNavigateToCapag,
+  onDeepenDossie,
+  isDeepening = false,
+  deepenError = null,
+  deepenSuccess = null,
 }: DossieExecutivoViewProps) {
   const [dossie, setDossie] = useState<DossieExecutivoData>(() =>
     construirDossieExecutivo(edital, selectedItemNumbers)
@@ -122,20 +146,33 @@ export default function DossieExecutivoView({
   }, [edital, selectedItemNumbers.join(",")]);
 
   const tema = TEMAS_DOSSIE[dossie.temaCor || "emerald"] || TEMAS_DOSSIE.emerald;
+  const [capagVersion, setCapagVersion] = useState(0);
 
-  // Diagnóstico CAPAG do órgão comprador
+  useEffect(() => {
+    const unsubscribe = assinarAtualizacaoCapag(() => setCapagVersion((v) => v + 1));
+    const pncpMeta = (edital as any).dadosOficiaisPNCP || {};
+    sincronizarCapagOficialMunicipios(pncpMeta.uf).catch(() => {});
+    return unsubscribe;
+  }, [edital]);
+
+  // Diagnóstico CAPAG do órgão comprador (priorizando o Município da disputa)
   const capagEnte = useMemo(() => {
     const pncpMeta = (edital as any).dadosOficiaisPNCP || {};
     return resolverCapagPorOrgaoOuLocal({
       uf: pncpMeta.uf,
       municipio: pncpMeta.municipio,
+      codigoIbge: pncpMeta.codigoIbge,
       orgao:
         edital.identificacaoCertame?.orgaoComprador ||
         pncpMeta.orgao ||
-        dossie.subtituloOrgao ||
-        edital.rawText,
+        dossie.subtituloOrgao,
+      unidade: pncpMeta.unidade,
+      enderecoEntrega: edital.logisticaCronograma?.enderecoEntrega,
+      textoApoio: edital.rawText,
+      esferaId: pncpMeta.esferaId,
+      priorizarMunicipio: true,
     });
-  }, [edital, dossie.subtituloOrgao]);
+  }, [edital, dossie.subtituloOrgao, capagVersion]);
 
   const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
 
@@ -334,6 +371,204 @@ export default function DossieExecutivoView({
     });
   };
 
+  // Manipuladores de edição das Seções Personalizadas Adaptativas
+  const secoesPersonalizadas = dossie.secoesPersonalizadas || [];
+
+  const updateSecoesPersonalizadas = (nextSecoes: DossieSecaoPersonalizada[]) => {
+    setDossie({ ...dossie, secoesPersonalizadas: nextSecoes });
+  };
+
+  const addSecaoPersonalizada = (tipo: DossieSecaoPersonalizadaTipo) => {
+    const uid = `sec-custom-${Date.now().toString(36)}`;
+    let novaSecao: DossieSecaoPersonalizada;
+    if (tipo === "tabela_parametros") {
+      novaSecao = {
+        id: uid,
+        titulo: "Regras Específicas de Precificação e Operação",
+        subtitulo: "Parâmetros específicos extraídos do Termo de Referência",
+        tipo: "tabela_parametros",
+        referenciaClausulas: "Termo de Referência",
+        itens: [
+          {
+            rotulo: "Parâmetro Específico",
+            valor: "Descreva a regra, tarifa ou obrigação com **destaques em negrito**.",
+            referencia: "Item X.Y",
+          },
+        ],
+      };
+    } else if (tipo === "tabela_comparativa") {
+      novaSecao = {
+        id: uid,
+        titulo: "Matriz Comparativa / Faixas de Medição ou Penalidades",
+        subtitulo: "Tabela comparativa de níveis, faixas ou perfis previstos no edital",
+        tipo: "tabela_comparativa",
+        referenciaClausulas: "Anexo / Minuta",
+        colunas: ["Categoria / Faixa", "Critério / Métrica", "Valor / Impacto"],
+        linhas: [["Exemplo 1", "Detalhamento oficial", "Valor / %"]],
+      };
+    } else {
+      novaSecao = {
+        id: uid,
+        titulo: "Obrigações Específicas da Contratada e Condições de Execução",
+        subtitulo: "Regras operacionais relevantes para a execução do contrato",
+        tipo: "lista_regras",
+        referenciaClausulas: "Minuta do Contrato",
+        topicos: [
+          {
+            titulo: "Regra Operacional",
+            detalhe: "Detalhe o prazo, SLA ou responsabilidade exigida da Contratada.",
+            referencia: "Cláusula X",
+          },
+        ],
+      };
+    }
+    updateSecoesPersonalizadas([...secoesPersonalizadas, novaSecao]);
+  };
+
+  const updateSecaoField = (
+    secIdx: number,
+    field: "titulo" | "subtitulo" | "referenciaClausulas",
+    value: string
+  ) => {
+    const next = [...secoesPersonalizadas];
+    next[secIdx] = { ...next[secIdx], [field]: value };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const moveSecaoPersonalizada = (secIdx: number, direction: -1 | 1) => {
+    const targetIdx = secIdx + direction;
+    if (targetIdx < 0 || targetIdx >= secoesPersonalizadas.length) return;
+    const next = [...secoesPersonalizadas];
+    const [moved] = next.splice(secIdx, 1);
+    next.splice(targetIdx, 0, moved);
+    updateSecoesPersonalizadas(next);
+  };
+
+  const removeSecaoPersonalizada = (secIdx: number) => {
+    updateSecoesPersonalizadas(secoesPersonalizadas.filter((_, i) => i !== secIdx));
+  };
+
+  const updateSecaoParamItem = (
+    secIdx: number,
+    itemIdx: number,
+    field: "rotulo" | "valor" | "referencia",
+    value: string
+  ) => {
+    const next = [...secoesPersonalizadas];
+    const itens = [...(next[secIdx].itens || [])];
+    itens[itemIdx] = { ...itens[itemIdx], [field]: value };
+    next[secIdx] = { ...next[secIdx], itens };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const addSecaoParamItem = (secIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const itens = [
+      ...(next[secIdx].itens || []),
+      { rotulo: "Novo Parâmetro", valor: "Informe a regra oficial do edital.", referencia: "" },
+    ];
+    next[secIdx] = { ...next[secIdx], itens };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const removeSecaoParamItem = (secIdx: number, itemIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const itens = (next[secIdx].itens || []).filter((_, i) => i !== itemIdx);
+    next[secIdx] = { ...next[secIdx], itens };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const updateSecaoCompColuna = (secIdx: number, colIdx: number, value: string) => {
+    const next = [...secoesPersonalizadas];
+    const colunas = [...(next[secIdx].colunas || [])];
+    colunas[colIdx] = value;
+    next[secIdx] = { ...next[secIdx], colunas };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const addSecaoCompColuna = (secIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const colunas = [...(next[secIdx].colunas || []), `Coluna ${(next[secIdx].colunas?.length || 0) + 1}`];
+    const linhas = (next[secIdx].linhas || []).map((l) => [...l, "—"]);
+    next[secIdx] = { ...next[secIdx], colunas, linhas };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const removeSecaoCompColuna = (secIdx: number, colIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const colunas = next[secIdx].colunas || [];
+    if (colunas.length <= 2) return;
+    next[secIdx] = {
+      ...next[secIdx],
+      colunas: colunas.filter((_, i) => i !== colIdx),
+      linhas: (next[secIdx].linhas || []).map((l) => l.filter((_, i) => i !== colIdx)),
+    };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const updateSecaoCompCelula = (secIdx: number, rowIdx: number, colIdx: number, value: string) => {
+    const next = [...secoesPersonalizadas];
+    const linhas = (next[secIdx].linhas || []).map((l) => [...l]);
+    if (!linhas[rowIdx]) return;
+    linhas[rowIdx][colIdx] = value;
+    next[secIdx] = { ...next[secIdx], linhas };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const addSecaoCompLinha = (secIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const colCount = Math.max(2, (next[secIdx].colunas || []).length);
+    const linhas = [...(next[secIdx].linhas || []), Array(colCount).fill("")];
+    next[secIdx] = { ...next[secIdx], linhas };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const removeSecaoCompLinha = (secIdx: number, rowIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const linhas = (next[secIdx].linhas || []).filter((_, i) => i !== rowIdx);
+    next[secIdx] = { ...next[secIdx], linhas };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const updateSecaoTopico = (
+    secIdx: number,
+    tpIdx: number,
+    field: "titulo" | "detalhe" | "referencia",
+    value: string
+  ) => {
+    const next = [...secoesPersonalizadas];
+    const topicos = [...(next[secIdx].topicos || [])];
+    topicos[tpIdx] = { ...topicos[tpIdx], [field]: value };
+    next[secIdx] = { ...next[secIdx], topicos };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const addSecaoTopico = (secIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const topicos = [
+      ...(next[secIdx].topicos || []),
+      { titulo: "Nova Regra Operacional", detalhe: "Descreva a exigência contratual.", referencia: "" },
+    ];
+    next[secIdx] = { ...next[secIdx], topicos };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const removeSecaoTopico = (secIdx: number, tpIdx: number) => {
+    const next = [...secoesPersonalizadas];
+    const topicos = (next[secIdx].topicos || []).filter((_, i) => i !== tpIdx);
+    next[secIdx] = { ...next[secIdx], topicos };
+    updateSecoesPersonalizadas(next);
+  };
+
+  const ehValorNumericoCelula = (valor: string): boolean => {
+    const s = String(valor || "").trim();
+    if (!s || s === "—") return false;
+    return /^(?:R\$\s*)?[\d.,]+(?:\s*(?:%|km|h|horas?|dias?|meses?|m²|un|\/km|\/mês|\/dia))?$/i.test(s);
+  };
+
+  const numSecaoPontos = 3 + secoesPersonalizadas.length;
+  const numSecaoChecklist = 4 + secoesPersonalizadas.length;
+
   return (
     <div className="space-y-4">
       {/* ═══════════════════════════════════════════════════════════════════════
@@ -378,6 +613,32 @@ export default function DossieExecutivoView({
             </span>
           )}
 
+          {onDeepenDossie && !isEditing && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isDeepening}
+              onClick={() => onDeepenDossie()}
+              className="text-xs font-bold gap-1.5 border-primary/40 text-foreground hover:bg-accent cursor-pointer"
+              title="Executa auditoria forense profunda no TR, ETP e Minuta de Contrato para extrair regras específicas deste objeto"
+            >
+              {isDeepening ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+                  <span>Auditando Cláusulas...</span>
+                </>
+              ) : (
+                <>
+                  <Microscope className="w-3.5 h-3.5 text-primary" />
+                  <span>
+                    {dossie.auditoriaAprofundada ? "Reexecutar Auditoria Forense" : "Aprofundar Dossiê"}
+                  </span>
+                </>
+              )}
+            </Button>
+          )}
+
           {isEditing ? (
             <>
               <Button
@@ -410,7 +671,7 @@ export default function DossieExecutivoView({
               className="text-xs font-bold gap-1.5 border-primary/40 text-foreground hover:bg-accent"
             >
               <Edit3 className="w-3.5 h-3.5 text-primary" />
-              <span>Editar Textos e Pontos de Atenção</span>
+              <span>Editar Textos e Seções</span>
             </Button>
           )}
 
@@ -426,6 +687,20 @@ export default function DossieExecutivoView({
           </Button>
         </div>
       </div>
+
+      {deepenError && (
+        <div className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-xl p-3 text-xs text-red-800 dark:text-red-200 flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+          <span>{deepenError}</span>
+        </div>
+      )}
+
+      {deepenSuccess && (
+        <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{deepenSuccess}</span>
+        </div>
+      )}
 
       {isEditing && (
         <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-xl p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -492,6 +767,17 @@ export default function DossieExecutivoView({
                     className="bg-slate-50 border-slate-300 text-slate-800 text-xs"
                   />
                 </div>
+                <div>
+                  <label className="text-[10px] font-mono uppercase text-slate-500 font-bold block mb-1">
+                    Natureza da Contratação (Classificação Adaptativa)
+                  </label>
+                  <Input
+                    value={dossie.naturezaObjeto || ""}
+                    onChange={e => setDossie({ ...dossie, naturezaObjeto: e.target.value })}
+                    placeholder="Ex: Locação de Veículos com Franquia de KM"
+                    className="bg-slate-50 border-slate-300 text-slate-800 text-xs"
+                  />
+                </div>
               </div>
             ) : (
               <>
@@ -534,6 +820,28 @@ export default function DossieExecutivoView({
                     )}
                   />
                 </p>
+
+                {(dossie.naturezaObjeto || dossie.auditoriaAprofundada) && (
+                  <p className="text-xs text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    {dossie.naturezaObjeto && (
+                      <span>
+                        <span className="font-semibold text-slate-800">Natureza da Contratação:</span>{" "}
+                        <span className="font-bold" style={{ color: tema.primaryHex }}>
+                          {dossie.naturezaObjeto}
+                        </span>
+                      </span>
+                    )}
+                    {dossie.naturezaObjeto && dossie.auditoriaAprofundada && (
+                      <span className="text-slate-300" aria-hidden="true">·</span>
+                    )}
+                    {dossie.auditoriaAprofundada && (
+                      <span className="text-slate-500 font-medium">
+                        Auditoria Forense Adaptativa ({secoesPersonalizadas.length}{" "}
+                        {secoesPersonalizadas.length === 1 ? "seção específica" : "seções específicas"})
+                      </span>
+                    )}
+                  </p>
+                )}
               </>
             )}
 
@@ -589,7 +897,11 @@ export default function DossieExecutivoView({
             {/* Indicador 3: Risco Pagador CAPAG (Tesouro Nacional) */}
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono uppercase tracking-wider text-slate-500 font-bold">
-                <span>Risco Pagador (CAPAG)</span>
+                <span>
+                  {capagEnte.esfera === "Município"
+                    ? "Risco Pagador (CAPAG Municipal)"
+                    : "Risco Pagador (CAPAG)"}
+                </span>
                 <Landmark className="w-3.5 h-3.5" style={{ color: tema.primaryHex }} />
               </div>
               <div className="mt-1 flex items-center justify-between gap-1.5">
@@ -599,7 +911,9 @@ export default function DossieExecutivoView({
               </div>
               <div className="flex items-center justify-between gap-1 mt-1">
                 <span className="text-[10px] text-slate-600 truncate">
-                  {capagEnte.nome} ({capagEnte.uf})
+                  {capagEnte.esfera === "Município"
+                    ? `Município de ${capagEnte.nome} (${capagEnte.uf})`
+                    : `${capagEnte.nome} (${capagEnte.uf})`}
                 </span>
                 {onNavigateToCapag && (
                   <button
@@ -609,6 +923,12 @@ export default function DossieExecutivoView({
                         uf: capagEnte.uf,
                         municipio: capagEnte.esfera === "Município" ? capagEnte.nome : undefined,
                         orgao: edital.identificacaoCertame?.orgaoComprador,
+                        esfera:
+                          capagEnte.esfera === "Município"
+                            ? "Município"
+                            : capagEnte.esfera === "Estado"
+                            ? "Estado"
+                            : undefined,
                       })
                     }
                     className="text-[10px] font-bold underline cursor-pointer shrink-0"
@@ -639,6 +959,61 @@ export default function DossieExecutivoView({
               </span>
             </div>
           </div>
+
+          {/* Índice Rápido Editorial quando há seções adaptativas */}
+          {!isEditing && secoesPersonalizadas.length > 0 && (
+            <nav
+              aria-label="Índice das seções do dossiê"
+              className="py-2 border-y border-slate-200 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] text-slate-600"
+            >
+              <span className="font-mono uppercase text-[10px] font-bold tracking-wider text-slate-400 mr-1">
+                Seções:
+              </span>
+              <a
+                href="#dossie-sec-1"
+                className="font-semibold hover:underline"
+                style={{ color: tema.primaryHex }}
+              >
+                1. Dados Oficiais
+              </a>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <a
+                href="#dossie-sec-2"
+                className="font-semibold hover:underline"
+                style={{ color: tema.primaryHex }}
+              >
+                2. Itens ({itensEditaveis.length})
+              </a>
+              {secoesPersonalizadas.map((sec, sIdx) => (
+                <React.Fragment key={sec.id}>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <a
+                    href={`#dossie-sec-${sec.id}`}
+                    className="font-semibold hover:underline"
+                    style={{ color: tema.primaryHex }}
+                  >
+                    {3 + sIdx}. {sec.titulo}
+                  </a>
+                </React.Fragment>
+              ))}
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <a
+                href="#dossie-sec-pontos"
+                className="font-semibold hover:underline"
+                style={{ color: tema.primaryHex }}
+              >
+                {numSecaoPontos}. Pontos de Atenção
+              </a>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <a
+                href="#dossie-sec-checklist"
+                className="font-semibold hover:underline"
+                style={{ color: tema.primaryHex }}
+              >
+                {numSecaoChecklist}. Checklist
+              </a>
+            </nav>
+          )}
 
           {/* 3. Quadro: SÍNTESE ESTRATÉGICA DA OPORTUNIDADE */}
           <div
@@ -677,7 +1052,7 @@ export default function DossieExecutivoView({
           </div>
 
           {/* 4. SEÇÃO 1: DADOS OFICIAIS, VALORES, PRAZO E LOCAL DE ENTREGA */}
-          <div className="space-y-3">
+          <div id="dossie-sec-1" className="space-y-3 scroll-mt-20">
             <div
               className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b"
               style={{ borderColor: tema.primaryHex }}
@@ -741,13 +1116,28 @@ export default function DossieExecutivoView({
                     >
                       <td className="py-2.5 px-3.5 font-bold text-slate-900 align-top border-r border-slate-200">
                         {isEditing ? (
-                          <Input
-                            value={row.parametro}
-                            onChange={e => updateParametroOficial(idx, "parametro", e.target.value)}
-                            className="bg-white border-slate-300 text-slate-900 font-bold text-xs h-8"
-                          />
+                          <div className="space-y-1.5">
+                            <Input
+                              value={row.parametro}
+                              onChange={e => updateParametroOficial(idx, "parametro", e.target.value)}
+                              className="bg-white border-slate-300 text-slate-900 font-bold text-xs h-8"
+                            />
+                            <Input
+                              value={row.referencia || ""}
+                              onChange={e => updateParametroOficial(idx, "referencia", e.target.value)}
+                              placeholder="Ref. cláusula (ex: Item 5.2)"
+                              className="bg-white border-slate-300 text-slate-600 text-[11px] h-7 font-mono"
+                            />
+                          </div>
                         ) : (
-                          row.parametro
+                          <div>
+                            <span>{row.parametro}</span>
+                            {row.referencia && (
+                              <span className="block text-[10.5px] font-mono font-normal text-slate-500 mt-0.5">
+                                Ref.: {row.referencia}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-2.5 px-3.5 text-slate-800 leading-relaxed align-top">
@@ -782,7 +1172,7 @@ export default function DossieExecutivoView({
           </div>
 
           {/* 5. SEÇÃO 2: PLANILHA DE ITENS, QUANTITATIVOS E VALORES MÁXIMOS */}
-          <div className="space-y-3">
+          <div id="dossie-sec-2" className="space-y-3 scroll-mt-20">
             <div
               className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b"
               style={{ borderColor: tema.primaryHex }}
@@ -1032,8 +1422,461 @@ export default function DossieExecutivoView({
             </div>
           </div>
 
-          {/* 6. SEÇÃO 3: PONTOS DE ATENÇÃO ("PEGADINHAS") E RISCOS CRÍTICOS DO EDITAL */}
-          <div className="space-y-3.5">
+          {/* SEÇÕES PERSONALIZADAS ADAPTATIVAS (3 .. 2 + N) — AUDITORIA FORENSE DO OBJETO */}
+          {secoesPersonalizadas.map((sec, secIdx) => {
+            const numeroSecao = 3 + secIdx;
+            return (
+              <div
+                key={sec.id || `sec-${secIdx}`}
+                id={`dossie-sec-${sec.id}`}
+                className="space-y-3 scroll-mt-20"
+              >
+                <div
+                  className="flex flex-wrap items-start justify-between gap-2 pb-1.5 border-b"
+                  style={{ borderColor: tema.primaryHex }}
+                >
+                  {isEditing ? (
+                    <div className="flex-1 min-w-[260px] space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="text-xs font-mono font-bold shrink-0"
+                          style={{ color: tema.primaryHex }}
+                        >
+                          {numeroSecao}.
+                        </span>
+                        <Input
+                          value={sec.titulo}
+                          onChange={(e) => updateSecaoField(secIdx, "titulo", e.target.value)}
+                          placeholder="Título da seção adaptativa"
+                          className="bg-slate-50 border-slate-300 text-slate-900 font-bold text-sm"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-5">
+                        <Input
+                          value={sec.subtitulo || ""}
+                          onChange={(e) => updateSecaoField(secIdx, "subtitulo", e.target.value)}
+                          placeholder="Subtítulo / escopo da seção (opcional)"
+                          className="bg-slate-50 border-slate-300 text-slate-700 text-xs h-7"
+                        />
+                        <Input
+                          value={sec.referenciaClausulas || ""}
+                          onChange={(e) => updateSecaoField(secIdx, "referenciaClausulas", e.target.value)}
+                          placeholder="Referência no edital (ex: Itens 5.1 a 5.8 do TR)"
+                          className="bg-slate-50 border-slate-300 text-slate-600 text-xs h-7 font-mono"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      <h3
+                        className="text-sm sm:text-base font-extrabold tracking-tight"
+                        style={{ color: tema.primaryHex }}
+                      >
+                        {numeroSecao}. {sec.titulo}
+                      </h3>
+                      {(sec.subtitulo || sec.referenciaClausulas) && (
+                        <p className="text-[11.5px] text-slate-500 flex flex-wrap items-center gap-x-2">
+                          {sec.subtitulo && <span>{sec.subtitulo}</span>}
+                          {sec.subtitulo && sec.referenciaClausulas && (
+                            <span className="text-slate-300" aria-hidden="true">·</span>
+                          )}
+                          {sec.referenciaClausulas && (
+                            <span className="font-mono text-[11px] text-slate-500">
+                              Ref.: {sec.referenciaClausulas}
+                            </span>
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {isEditing && (
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={secIdx === 0}
+                        onClick={() => moveSecaoPersonalizada(secIdx, -1)}
+                        className="p-1.5 text-slate-600 hover:bg-slate-100 rounded border border-slate-300 disabled:opacity-35 cursor-pointer"
+                        title="Mover seção para cima"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={secIdx === secoesPersonalizadas.length - 1}
+                        onClick={() => moveSecaoPersonalizada(secIdx, 1)}
+                        className="p-1.5 text-slate-600 hover:bg-slate-100 rounded border border-slate-300 disabled:opacity-35 cursor-pointer"
+                        title="Mover seção para baixo"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeSecaoPersonalizada(secIdx)}
+                        className="px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-50 rounded border border-red-200 flex items-center gap-1 cursor-pointer"
+                        title="Remover seção inteira"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Excluir Seção</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Layout 1: Tabela de Parâmetros Específicos */}
+                {sec.tipo === "tabela_parametros" && (
+                  <div className="space-y-2">
+                    <div className="overflow-x-auto border border-slate-300 rounded-md">
+                      <table className="w-full text-left border-collapse text-xs sm:text-[13px]">
+                        <thead>
+                          <tr style={{ backgroundColor: tema.primaryHex }} className="text-white">
+                            <th className="py-2.5 px-3.5 font-bold w-1/3 sm:w-[30%] border-r border-white/20">
+                              Parâmetro Específico
+                            </th>
+                            <th className="py-2.5 px-3.5 font-bold">
+                              Regra / Condição Oficial do Edital
+                            </th>
+                            {isEditing && <th className="py-2.5 px-2 w-10 text-center">Ação</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {(sec.itens || []).map((item, itemIdx) => (
+                            <tr
+                              key={itemIdx}
+                              className={itemIdx % 2 === 1 ? "bg-slate-50/90" : "bg-white"}
+                            >
+                              <td className="py-2.5 px-3.5 font-bold text-slate-900 align-top border-r border-slate-200">
+                                {isEditing ? (
+                                  <div className="space-y-1.5">
+                                    <Input
+                                      value={item.rotulo}
+                                      onChange={(e) =>
+                                        updateSecaoParamItem(secIdx, itemIdx, "rotulo", e.target.value)
+                                      }
+                                      className="bg-white border-slate-300 text-slate-900 font-bold text-xs h-8"
+                                    />
+                                    <Input
+                                      value={item.referencia || ""}
+                                      onChange={(e) =>
+                                        updateSecaoParamItem(secIdx, itemIdx, "referencia", e.target.value)
+                                      }
+                                      placeholder="Ref. (ex: Item 5.2 do TR)"
+                                      className="bg-white border-slate-300 text-slate-600 text-[11px] h-7 font-mono"
+                                    />
+                                  </div>
+                                ) : (
+                                  <div>
+                                    <span>{item.rotulo}</span>
+                                    {item.referencia && (
+                                      <span className="block text-[10.5px] font-mono font-normal text-slate-500 mt-0.5">
+                                        Ref.: {item.referencia}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3.5 text-slate-800 leading-relaxed align-top">
+                                {isEditing ? (
+                                  <Textarea
+                                    value={item.valor}
+                                    onChange={(e) =>
+                                      updateSecaoParamItem(secIdx, itemIdx, "valor", e.target.value)
+                                    }
+                                    rows={2}
+                                    className="bg-white border-slate-300 text-slate-900 text-xs"
+                                  />
+                                ) : (
+                                  <RichInlineText text={item.valor} />
+                                )}
+                              </td>
+                              {isEditing && (
+                                <td className="py-2.5 px-2 text-center align-top">
+                                  <button
+                                    type="button"
+                                    onClick={() => removeSecaoParamItem(secIdx, itemIdx)}
+                                    className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    title="Remover parâmetro"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {isEditing && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => addSecaoParamItem(secIdx)}
+                        className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Adicionar Parâmetro</span>
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {/* Layout 2: Tabela Comparativa Multi-Coluna */}
+                {sec.tipo === "tabela_comparativa" && (
+                  <div className="space-y-2">
+                    <div className="overflow-x-auto border border-slate-300 rounded-md">
+                      <table className="w-full text-left border-collapse text-xs sm:text-[13px]">
+                        <thead>
+                          <tr style={{ backgroundColor: tema.primaryHex }} className="text-white">
+                            {(sec.colunas || []).map((col, colIdx) => (
+                              <th
+                                key={colIdx}
+                                className="py-2.5 px-3 font-bold border-r border-white/20 last:border-r-0"
+                              >
+                                {isEditing ? (
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      value={col}
+                                      onChange={(e) =>
+                                        updateSecaoCompColuna(secIdx, colIdx, e.target.value)
+                                      }
+                                      className="bg-white/15 text-white placeholder-white/70 px-1.5 py-0.5 rounded w-full text-xs font-bold focus:outline-none"
+                                    />
+                                    {(sec.colunas?.length || 0) > 2 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => removeSecaoCompColuna(secIdx, colIdx)}
+                                        className="p-0.5 text-white/80 hover:text-white cursor-pointer shrink-0"
+                                        title="Remover coluna"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : (
+                                  col
+                                )}
+                              </th>
+                            ))}
+                            {isEditing && <th className="py-2.5 px-2 w-10 text-center">Ação</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {(sec.linhas || []).map((linha, rowIdx) => (
+                            <tr
+                              key={rowIdx}
+                              className={rowIdx % 2 === 1 ? "bg-slate-50/90" : "bg-white"}
+                            >
+                              {(sec.colunas || []).map((_, colIdx) => {
+                                const celula = linha[colIdx] ?? "";
+                                const isNum = colIdx > 0 && ehValorNumericoCelula(celula);
+                                return (
+                                  <td
+                                    key={colIdx}
+                                    className={`py-2 px-3 align-top border-r border-slate-200 last:border-r-0 ${
+                                      colIdx === 0
+                                        ? "font-bold text-slate-900"
+                                        : isNum
+                                        ? "text-right font-mono tabular-nums text-slate-900 whitespace-nowrap"
+                                        : "text-slate-800"
+                                    }`}
+                                  >
+                                    {isEditing ? (
+                                      <Input
+                                        value={celula}
+                                        onChange={(e) =>
+                                          updateSecaoCompCelula(secIdx, rowIdx, colIdx, e.target.value)
+                                        }
+                                        className="bg-white border-slate-300 text-slate-900 text-xs h-7 px-2"
+                                      />
+                                    ) : (
+                                      <RichInlineText text={celula || "—"} />
+                                    )}
+                                  </td>
+                                );
+                              })}
+                              {isEditing && (
+                                <td className="py-2 px-2 text-center align-top">
+                                  <button
+                                    type="button"
+                                    onClick={() => removeSecaoCompLinha(secIdx, rowIdx)}
+                                    className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                    title="Remover linha"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {isEditing && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => addSecaoCompLinha(secIdx)}
+                          className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Adicionar Linha</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => addSecaoCompColuna(secIdx)}
+                          className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Adicionar Coluna</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Layout 3: Lista Estruturada de Regras / Obrigações */}
+                {sec.tipo === "lista_regras" && (
+                  <div className="space-y-2.5">
+                    <ul className="divide-y divide-slate-200 border border-slate-200 rounded-md bg-white">
+                      {(sec.topicos || []).map((tp, tpIdx) => (
+                        <li
+                          key={tpIdx}
+                          className={
+                            isEditing
+                              ? "p-3 bg-slate-50 space-y-2"
+                              : "px-3.5 py-2.5 text-xs sm:text-[13.5px] text-slate-800 leading-relaxed"
+                          }
+                        >
+                          {isEditing ? (
+                            <div className="space-y-2">
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <Input
+                                  value={tp.titulo}
+                                  onChange={(e) =>
+                                    updateSecaoTopico(secIdx, tpIdx, "titulo", e.target.value)
+                                  }
+                                  placeholder="Título da regra ou obrigação"
+                                  className="bg-white border-slate-300 text-slate-900 font-bold text-xs flex-1"
+                                />
+                                <Input
+                                  value={tp.referencia || ""}
+                                  onChange={(e) =>
+                                    updateSecaoTopico(secIdx, tpIdx, "referencia", e.target.value)
+                                  }
+                                  placeholder="Ref. (ex: Cláusula 8.2)"
+                                  className="bg-white border-slate-300 text-slate-600 text-xs sm:w-44 font-mono"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeSecaoTopico(secIdx, tpIdx)}
+                                  className="px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-50 rounded border border-red-200 flex items-center gap-1 shrink-0 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Excluir</span>
+                                </button>
+                              </div>
+                              <Textarea
+                                value={tp.detalhe}
+                                onChange={(e) =>
+                                  updateSecaoTopico(secIdx, tpIdx, "detalhe", e.target.value)
+                                }
+                                rows={2}
+                                className="bg-white border-slate-300 text-slate-900 text-xs"
+                              />
+                            </div>
+                          ) : (
+                            <div className="flex items-start gap-2.5">
+                              <span
+                                className="mt-1.5 w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: tema.primaryHex }}
+                              />
+                              <p className="flex-1">
+                                <strong className="font-extrabold text-slate-950">{tp.titulo}</strong>
+                                {tp.referencia && (
+                                  <span className="text-[11px] font-mono text-slate-500 ml-1.5">
+                                    ({tp.referencia})
+                                  </span>
+                                )}
+                                <strong className="font-extrabold text-slate-950">: </strong>
+                                <RichInlineText text={tp.detalhe} />
+                              </p>
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    {isEditing && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => addSecaoTopico(secIdx)}
+                        className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Adicionar Regra / Obrigação</span>
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Barra para Adicionar Novas Seções Personalizadas no Modo de Edição */}
+          {isEditing && (
+            <div className="p-3.5 border border-dashed border-slate-300 rounded-md bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs text-slate-700">
+                <strong className="font-bold text-slate-900 block">
+                  Adicionar Seção Adaptativa Personalizada
+                </strong>
+                <span className="text-[11px] text-slate-500">
+                  Insira tabelas ou regras específicas deste edital (também serão exportadas no PDF A4).
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => addSecaoPersonalizada("tabela_parametros")}
+                  className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Tabela de Parâmetros</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => addSecaoPersonalizada("tabela_comparativa")}
+                  className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Tabela Comparativa</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => addSecaoPersonalizada("lista_regras")}
+                  className="h-7 text-xs font-bold gap-1 bg-white text-slate-800 border-slate-300 hover:bg-slate-100"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Lista de Regras</span>
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* PONTOS DE ATENÇÃO ("PEGADINHAS") E RISCOS CRÍTICOS DO EDITAL */}
+          <div id="dossie-sec-pontos" className="space-y-3.5 scroll-mt-20">
             <div
               className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b"
               style={{ borderColor: tema.primaryHex }}
@@ -1049,7 +1892,11 @@ export default function DossieExecutivoView({
                   className="text-sm sm:text-base font-extrabold tracking-tight"
                   style={{ color: tema.primaryHex }}
                 >
-                  {dossie.secao3Titulo}
+                  {formatarTituloSecaoNumerada(
+                    numSecaoPontos,
+                    dossie.secao3Titulo,
+                    'Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital'
+                  )}
                 </h3>
               )}
 
@@ -1092,13 +1939,19 @@ export default function DossieExecutivoView({
                             value={pa.prefixo}
                             onChange={e => updatePontoAtencao(idx, "prefixo", e.target.value)}
                             placeholder="PONTO DE ATENÇÃO 1"
-                            className="bg-white border-red-300 text-red-800 font-extrabold text-xs sm:w-52"
+                            className="bg-white border-red-300 text-red-800 font-extrabold text-xs sm:w-44"
                           />
                           <Input
                             value={pa.titulo}
                             onChange={e => updatePontoAtencao(idx, "titulo", e.target.value)}
                             placeholder="Título do ponto crítico e cláusula do edital"
                             className="bg-white border-red-300 text-red-800 font-bold text-xs flex-1"
+                          />
+                          <Input
+                            value={pa.referencia || ""}
+                            onChange={e => updatePontoAtencao(idx, "referencia", e.target.value)}
+                            placeholder="Ref. (ex: Item 7.4)"
+                            className="bg-white border-slate-300 text-slate-600 text-xs sm:w-36 font-mono"
                           />
                           <button
                             type="button"
@@ -1136,8 +1989,14 @@ export default function DossieExecutivoView({
                         </button>
                         <p className="text-xs sm:text-[13.5px] text-slate-800 leading-relaxed">
                           <strong className="font-extrabold text-red-700">
-                            {pa.prefixo || `PONTO DE ATENÇÃO ${idx + 1}`} — {pa.titulo}:{" "}
+                            {pa.prefixo || `PONTO DE ATENÇÃO ${idx + 1}`} — {pa.titulo}
                           </strong>
+                          {pa.referencia && (
+                            <span className="text-[11px] font-mono text-slate-500 ml-1.5">
+                              [{pa.referencia}]
+                            </span>
+                          )}
+                          <strong className="font-extrabold text-red-700">: </strong>
                           <RichInlineText text={pa.descricao} />
                         </p>
                       </div>
@@ -1148,8 +2007,8 @@ export default function DossieExecutivoView({
             </ul>
           </div>
 
-          {/* 7. SEÇÃO 4: CHECKLIST RÁPIDO DE HABILITAÇÃO E PROPOSTA */}
-          <div className="space-y-3.5">
+          {/* CHECKLIST COMPLETO DE HABILITAÇÃO E PROPOSTA */}
+          <div id="dossie-sec-checklist" className="space-y-3.5 scroll-mt-20">
             <div
               className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b"
               style={{ borderColor: tema.primaryHex }}
@@ -1165,7 +2024,11 @@ export default function DossieExecutivoView({
                   className="text-sm sm:text-base font-extrabold tracking-tight"
                   style={{ color: tema.primaryHex }}
                 >
-                  {dossie.secao4Titulo}
+                  {formatarTituloSecaoNumerada(
+                    numSecaoChecklist,
+                    dossie.secao4Titulo,
+                    "Checklist Completo de Habilitação e Proposta"
+                  )}
                 </h3>
               )}
 
@@ -1199,12 +2062,18 @@ export default function DossieExecutivoView({
                   >
                     {isEditing ? (
                       <div className="space-y-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                           <Input
                             value={cat.categoria}
                             onChange={e => updateChecklistCat(idx, "categoria", e.target.value)}
                             placeholder="Ex: Jurídica e Fiscal (Item 13.11)"
                             className="bg-white border-slate-300 text-slate-900 font-bold text-xs flex-1"
+                          />
+                          <Input
+                            value={cat.referencia || ""}
+                            onChange={e => updateChecklistCat(idx, "referencia", e.target.value)}
+                            placeholder="Ref. (ex: Item 11.4)"
+                            className="bg-white border-slate-300 text-slate-600 text-xs sm:w-40 font-mono"
                           />
                           <button
                             type="button"
@@ -1242,8 +2111,14 @@ export default function DossieExecutivoView({
                         </button>
                         <p className="text-xs sm:text-[13.5px] text-slate-800 leading-relaxed">
                           <strong className="font-extrabold text-slate-950">
-                            {cat.categoria}:{" "}
+                            {cat.categoria}
                           </strong>
+                          {cat.referencia && (
+                            <span className="text-[11px] font-mono text-slate-500 ml-1.5">
+                              ({cat.referencia})
+                            </span>
+                          )}
+                          <strong className="font-extrabold text-slate-950">: </strong>
                           <RichInlineText text={cat.descricao} />
                         </p>
                       </div>

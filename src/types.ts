@@ -38,6 +38,7 @@ export interface EditalAnalysis {
   // Decoded 6 premium pillars
   identificacaoCertame?: {
     orgaoComprador: string;
+    cnpjOrgao?: string;
     modalidade: string;
     identificacaoNumerica: string;
     dataHoraSessao: string;
@@ -87,23 +88,60 @@ export interface EditalAnalysis {
 export interface DossieParametroOficial {
   parametro: string;
   regra: string;
+  referencia?: string;
 }
 
 export interface DossiePontoAtencao {
   prefixo: string;
   titulo: string;
   descricao: string;
+  referencia?: string;
 }
 
 export interface DossieChecklistCategoria {
   categoria: string;
   descricao: string;
+  referencia?: string;
+}
+
+export interface DossieSecaoParametroItem {
+  rotulo: string;
+  valor: string;
+  referencia?: string;
+}
+
+export interface DossieSecaoTopico {
+  titulo: string;
+  detalhe: string;
+  referencia?: string;
+}
+
+export type DossieSecaoPersonalizadaTipo =
+  | "tabela_parametros"
+  | "tabela_comparativa"
+  | "lista_regras";
+
+export interface DossieSecaoPersonalizada {
+  id: string;
+  titulo: string;
+  subtitulo?: string;
+  tipo: DossieSecaoPersonalizadaTipo;
+  referenciaClausulas?: string;
+  /** Usado quando tipo === "tabela_parametros" */
+  itens?: DossieSecaoParametroItem[];
+  /** Usado quando tipo === "tabela_comparativa" */
+  colunas?: string[];
+  linhas?: string[][];
+  /** Usado quando tipo === "lista_regras" */
+  topicos?: DossieSecaoTopico[];
 }
 
 export interface DossieExecutivoData {
   kicker: string;
   titulo: string;
   subtituloOrgao: string;
+  naturezaObjeto?: string;
+  auditoriaAprofundada?: boolean;
   sinteseTitulo: string;
   sinteseTexto: string;
   secao1Titulo: string;
@@ -111,6 +149,8 @@ export interface DossieExecutivoData {
   dadosOficiais: DossieParametroOficial[];
   secao2Titulo: string;
   especificacaoComum?: string;
+  /** Seções dinâmicas criadas pela IA conforme o domínio e regras reais de cada edital */
+  secoesPersonalizadas?: DossieSecaoPersonalizada[];
   secao3Titulo: string;
   pontosAtencao: DossiePontoAtencao[];
   secao4Titulo: string;
@@ -208,6 +248,10 @@ export interface DisputaRow {
   linkPNCP?: string; // Link direto do edital/contratação no PNCP
   noCalendario?: boolean; // Controla se a disputa deve aparecer no Calendário (default: true quando agendada)
   verificado?: boolean; // Controla se o usuário já estudou/verificou esta disputa (default: false)
+  analisadoPorIA?: boolean; // Indica que a disputa foi analisada e agendada pelo Piloto Automático IA
+  nivelRiscoArmadilhas?: "baixo" | "medio" | "alto"; // Selo de Alerta de Risco do Radar de Armadilhas
+  armadilhasResumo?: string; // Resumo curto das armadilhas detectadas no edital
+  autopilotDisputaId?: string; // Referência para abrir o Kit Pré-Preparado no Calendário
 }
 
 // Bloco de Notas — pastas e notas são texto do próprio usuário, sem nada

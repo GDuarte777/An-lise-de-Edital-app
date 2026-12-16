@@ -319,6 +319,12 @@ const SERVER_AI_ROUTES = new Set([
   "/api/analyze-edital",
   "/api/upload-chunk/init",
   "/api/upload-chunk",
+  "/api/autopilot/quote-price",
+  "/api/autopilot/competitiveness",
+  "/api/autopilot/server-sync",
+  "/api/autopilot/server-status",
+  "/api/autopilot/server-run",
+  "/api/autopilot/server-ack",
 ]);
 
 // Authenticated fetch wrapper: sends requests to the backend server (/api/*) with automatic fallback

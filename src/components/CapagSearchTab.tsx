@@ -34,8 +34,10 @@ import {
   CAPAG_ESTADOS,
   CAPAG_MUNICIPIOS_PRINCIPAIS,
   NOMES_UF,
+  assinarAtualizacaoCapag,
   carregarMunicipiosCapagPorUf,
   obterEstiloNotaCapag,
+  sincronizarCapagOficialMunicipios,
   type EnteCapag,
   type NotaCapag,
 } from "../utils/capagData";
@@ -45,6 +47,7 @@ interface CapagSearchTabProps {
     uf?: string;
     municipio?: string;
     orgao?: string;
+    esfera?: "Município" | "Estado";
   } | null;
   onClearInitialFocus?: () => void;
 }
@@ -62,23 +65,36 @@ export default function CapagSearchTab({
   const [municipiosUfCarregados, setMunicipiosUfCarregados] = useState<EnteCapag[]>([]);
   const [carregandoMunicipiosIbge, setCarregandoMunicipiosIbge] = useState(false);
   const [selectedEnte, setSelectedEnte] = useState<EnteCapag | null>(null);
+  const [capagSyncVersion, setCapagSyncVersion] = useState(0);
+
+  useEffect(() => {
+    const unsubscribe = assinarAtualizacaoCapag(() => setCapagSyncVersion((v) => v + 1));
+    sincronizarCapagOficialMunicipios().catch(() => {});
+    return unsubscribe;
+  }, []);
 
   // Quando o usuário vem do Radar PNCP ou Análise de Edital clicando em um selo CAPAG
   useEffect(() => {
     if (!initialFocusQuery) return;
-    const { uf, municipio } = initialFocusQuery;
+    const { uf, municipio, esfera } = initialFocusQuery;
     if (uf && uf !== "BR" && NOMES_UF[uf.toUpperCase()]) {
       setSelectedUf(uf.toUpperCase());
     }
     if (municipio && municipio !== "Município Atendido") {
       setSearchQuery(municipio);
+      setEsferaFilter(esfera === "Estado" ? "Estado" : "Município");
+    } else if (esfera === "Estado") {
+      setEsferaFilter("Estado");
+      setSearchQuery("");
+    } else if (esfera === "Município") {
+      setEsferaFilter("Município");
     }
     if (onClearInitialFocus) {
       onClearInitialFocus();
     }
   }, [initialFocusQuery, onClearInitialFocus]);
 
-  // Quando uma UF específica é selecionada, carrega todos os municípios daquela UF na API oficial do IBGE
+  // Quando uma UF específica é selecionada, carrega todos os municípios daquela UF na API oficial do IBGE + STN
   useEffect(() => {
     if (selectedUf === "TODAS") {
       setMunicipiosUfCarregados([]);
@@ -102,7 +118,7 @@ export default function CapagSearchTab({
     return () => {
       cancelado = true;
     };
-  }, [selectedUf]);
+  }, [selectedUf, capagSyncVersion]);
 
   // Fecha o modal com ESC
   useEffect(() => {
@@ -114,7 +130,7 @@ export default function CapagSearchTab({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedEnte]);
 
-  // Base combinada de Estados + Municípios (usa todos os municípios do IBGE quando uma UF está selecionada)
+  // Base combinada de Estados + Municípios (usa todos os municípios do IBGE + STN quando uma UF está selecionada)
   const baseCompleta = useMemo(() => {
     if (selectedUf !== "TODAS") {
       const estadoDaUf = CAPAG_ESTADOS.filter((e) => e.uf === selectedUf);
@@ -123,20 +139,27 @@ export default function CapagSearchTab({
           ? municipiosUfCarregados
           : CAPAG_MUNICIPIOS_PRINCIPAIS.filter((m) => m.uf === selectedUf);
 
-      // Garante que os municípios principais curados prevaleçam sobre os gerados
+      // Mantém registros oficiais STN com precedência; usa curados apenas quando não há registro oficial STN
       const mapaMuns = new Map<string, EnteCapag>();
       for (const m of muns) {
         mapaMuns.set(m.nome.toLowerCase(), m);
       }
       for (const mCurado of CAPAG_MUNICIPIOS_PRINCIPAIS.filter((m) => m.uf === selectedUf)) {
-        mapaMuns.set(mCurado.nome.toLowerCase(), mCurado);
+        const key = mCurado.nome.toLowerCase();
+        const existente = mapaMuns.get(key);
+        if (
+          !existente ||
+          !existente.fonteOficial?.toLowerCase().includes("tesouro transparente")
+        ) {
+          mapaMuns.set(key, mCurado);
+        }
       }
 
       return [...estadoDaUf, ...Array.from(mapaMuns.values())];
     }
 
     return [...CAPAG_ESTADOS, ...CAPAG_MUNICIPIOS_PRINCIPAIS];
-  }, [selectedUf, municipiosUfCarregados]);
+  }, [selectedUf, municipiosUfCarregados, capagSyncVersion]);
 
   const resultadosFiltrados = useMemo(() => {
     const q = searchQuery

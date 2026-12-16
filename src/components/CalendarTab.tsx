@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays, ChevronLeft, ChevronRight, ExternalLink, Filter, Landmark, AlertCircle, CalendarPlus,
-  Plus, Pencil, Trash2, Link2, MessageSquarePlus, CalendarX, Sparkles, FileText, CheckCircle
+  Plus, Pencil, Trash2, Link2, MessageSquarePlus, CalendarX, Sparkles, FileText, CheckCircle,
+  BriefcaseBusiness, ShieldAlert
 } from "lucide-react";
 import { DisputaRow, DisputaStatus, DisputaStatusType, EditalAnalysis } from "../types";
 import {
@@ -34,13 +35,23 @@ import {
   mesclarDisputasComPendentesLocais,
   lerDisputasVerificadas,
   definirDisputaVerificadaLocal,
+  lerDisputasAnalisadasPorIA,
+  ehDisputaAnalisadaPorIA,
+  obterRiscoArmadilhasDisputa,
 } from "../utils/disputaSync";
+import {
+  buscarKitPrePreparado,
+  gerarKitPrePreparado,
+  salvarKitPrePreparado,
+  type KitPrePreparadoDisputa,
+} from "../utils/autopilotIntelligence";
 import { baixarIcsDeDisputas, contarDisputasExportaveis } from "../utils/icsExport";
 import { useEditalHistory } from "../utils/editalHistory";
 import { extrairNumeroEdital } from "../utils/identificacaoEdital";
 import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
 import { encontrarEditalDaDisputa } from "../utils/disputaDossie";
 import DisputaDateTag from "./DisputaDateTag";
+import AutopilotKitModal from "./AutopilotKitModal";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import { Badge } from "./ui/badge";
@@ -148,6 +159,7 @@ export default function CalendarTab({
     const foraDoCalendario = lerDisputasForaDoCalendario();
     const excluidas = lerDisputasExcluidas();
     const verificadas = lerDisputasVerificadas();
+    const analisadasIa = lerDisputasAnalisadasPorIA();
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -157,7 +169,8 @@ export default function CalendarTab({
             .map((r: any) => ({
               ...r,
               noCalendario: typeof r.noCalendario === "boolean" ? r.noCalendario : !foraDoCalendario.has(r.id),
-              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id))
+              verificado: typeof r.verificado === "boolean" ? r.verificado : verificadas.has(String(r.id)),
+              analisadoPorIA: ehDisputaAnalisadaPorIA(r, analisadasIa),
             }));
         }
       } catch (e) {
@@ -182,6 +195,63 @@ export default function CalendarTab({
   const [selectedDay, setSelectedDay] = useState<Date | null>(null);
   const [disputaParaExcluir, setDisputaParaExcluir] = useState<DisputaRow | null>(null);
   const [excluindoDisputa, setExcluindoDisputa] = useState(false);
+  const [kitModalAberto, setKitModalAberto] = useState<KitPrePreparadoDisputa | null>(null);
+
+  const abrirKitDaDisputa = useCallback((row: DisputaRow) => {
+    const salvo = buscarKitPrePreparado([
+      row.id,
+      row.autopilotDisputaId,
+      row.numeroLicitacao,
+      row.linkPNCP,
+    ]);
+    if (salvo) {
+      setKitModalAberto(salvo);
+      return;
+    }
+    const valorEst = Number(row.valorEstimadoItem) || 0;
+    const risco = obterRiscoArmadilhasDisputa(row);
+    const fallback = gerarKitPrePreparado({
+      disputaId: row.id,
+      linkPNCP: row.linkPNCP,
+      orgao: row.orgao || "Órgão não informado",
+      numeroCompra: row.numeroLicitacao || "N/A",
+      modalidade: "Licitação Eletrônica",
+      portal: row.portal || "PNCP",
+      dataHoraDisputa: row.dataHoraDisputa || "",
+      objetoCompra: row.produtoItem || row.observacoes || "Objeto não detalhado",
+      itensCotados: [],
+      valorEstimadoTotal: valorEst,
+      custoProdutosTotal: 0,
+      valorImpostosTotal: 0,
+      aliquotaImpostosPct: 0,
+      valorFreteLogisticaTotal: 0,
+      custoTotalOperacao: 0,
+      lancePisoTotal: Number(row.valorMinimoPiso) || Number(row.nossoValorAlvo) || valorEst,
+      lanceAlvoSugeridoTotal: Number(row.nossoValorAlvo) || valorEst,
+      lucroNoEstimadoTotal: 0,
+      margemNoEstimadoPct: 0,
+      margemMinimaExigidaPct: 15,
+      resumoFiscal: "Consulte os detalhes fiscais no Piloto Automático IA.",
+      resumoFrete: "Estimativa disponível após nova varredura.",
+      radarArmadilhas: risco
+        ? {
+            nivelRisco: risco.nivelRiscoArmadilhas,
+            totalArmadilhas: 1,
+            armadilhas: [
+              {
+                tipo: "outro",
+                titulo: "Alerta identificado no edital",
+                severidade: risco.nivelRiscoArmadilhas === "alto" ? "alta" : "media",
+                descricao: risco.armadilhasResumo,
+              },
+            ],
+            resumoCurto: risco.armadilhasResumo,
+          }
+        : undefined,
+    });
+    salvarKitPrePreparado(fallback, [row.id, row.numeroLicitacao || ""].filter(Boolean));
+    setKitModalAberto(fallback);
+  }, []);
 
   const editalHistory = useEditalHistory();
   const [selectedHistoryId, setSelectedHistoryId] = useState<string>("");
@@ -738,6 +808,15 @@ export default function CalendarTab({
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 pl-3.5 text-[10px] text-muted-foreground">
                     {row.numeroLicitacao && <span className="font-mono font-semibold text-primary">{row.numeroLicitacao}</span>}
                     {row.status && <span>• {row.status}</span>}
+                    {ehDisputaAnalisadaPorIA(row) && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300"
+                        title="Disputa analisada e agendada automaticamente pelo Piloto Automático IA"
+                      >
+                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                        Analisado por IA
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -919,16 +998,27 @@ export default function CalendarTab({
 
                   {/* Telas maiores: chips de texto com hora + órgão */}
                   <div className="hidden w-full min-w-0 flex-col gap-0.5 sm:flex">
-                    {events.slice(0, 2).map(row => (
-                      <span
-                        key={row.id}
-                        className="truncate rounded px-1 py-0.5 text-[9px] font-semibold"
-                        style={{ backgroundColor: getStatusColor(row.status), color: getContrastTextColor(getStatusColor(row.status)) }}
-                        title={`${row.verificado ? "[Verificado] " : ""}${row.orgao} — ${row.dataHoraDisputa}`}
-                      >
-                        {row.verificado ? `✓ ${row.orgao}` : row.orgao}
-                      </span>
-                    ))}
+                    {events.slice(0, 2).map(row => {
+                      const isIa = ehDisputaAnalisadaPorIA(row);
+                      return (
+                        <span
+                          key={row.id}
+                          className="flex items-center gap-1 truncate rounded px-1 py-0.5 text-[9px] font-semibold"
+                          style={{ backgroundColor: getStatusColor(row.status), color: getContrastTextColor(getStatusColor(row.status)) }}
+                          title={`${isIa ? "[Analisado por IA] " : ""}${row.verificado ? "[Verificado] " : ""}${row.orgao} — ${row.dataHoraDisputa}`}
+                        >
+                          {isIa && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-black/20 px-1 py-0 text-[8px] font-bold tracking-tight">
+                              <Sparkles className="h-2 w-2 shrink-0" />
+                              IA
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {row.verificado ? `✓ ${row.orgao}` : row.orgao}
+                          </span>
+                        </span>
+                      );
+                    })}
                     {events.length > 2 && (
                       <span className="text-[9px] font-semibold text-muted-foreground">+{events.length - 2} mais</span>
                     )}
@@ -1013,6 +1103,15 @@ export default function CalendarTab({
                   <div className="flex flex-wrap items-center gap-1.5 pl-3.5">
                     <span className="font-mono text-[10px] text-success">{row.dataHoraDisputa}</span>
                     <DisputaDateTag value={row.dataHoraDisputa} className="px-1.5 py-0 text-[9px]" />
+                    {ehDisputaAnalisadaPorIA(row) && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300"
+                        title="Disputa analisada automaticamente pelo Piloto Automático IA"
+                      >
+                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                        Analisado por IA
+                      </span>
+                    )}
                   </div>
                 </div>
               ))}
@@ -1042,9 +1141,40 @@ export default function CalendarTab({
                 }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <p className="min-w-0 flex-1 break-words text-sm font-semibold leading-snug text-foreground">
-                    {row.orgao || "Órgão não informado"}
-                  </p>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="break-words text-sm font-semibold leading-snug text-foreground">
+                      {row.orgao || "Órgão não informado"}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ehDisputaAnalisadaPorIA(row) && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
+                          title="Disputa analisada, cotada e agendada automaticamente pelo Piloto Automático IA"
+                        >
+                          <Sparkles className="h-3 w-3 shrink-0" />
+                          Analisado por IA
+                        </span>
+                      )}
+                      {(() => {
+                        const risco = obterRiscoArmadilhasDisputa(row);
+                        if (!risco) return null;
+                        const ehAlto = risco.nivelRiscoArmadilhas === "alto";
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                              ehAlto
+                                ? "border-destructive/40 bg-destructive/12 text-destructive"
+                                : "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                            }`}
+                            title={risco.armadilhasResumo}
+                          >
+                            <ShieldAlert className="h-3 w-3 shrink-0" />
+                            {ehAlto ? "Alerta de Risco Alto" : "Atenção no Edital"}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -1148,6 +1278,27 @@ export default function CalendarTab({
                 )}
 
                 <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border pt-2">
+                  {(ehDisputaAnalisadaPorIA(row) ||
+                    Boolean(
+                      buscarKitPrePreparado([
+                        row.id,
+                        row.autopilotDisputaId,
+                        row.numeroLicitacao,
+                        row.linkPNCP,
+                      ])
+                    )) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1 border-emerald-500/35 bg-emerald-500/10 px-2 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      onClick={() => abrirKitDaDisputa(row)}
+                      title="Abrir Kit Pré-Preparado IA (Checklist de Habilitação, Lance Piso e Rascunho de Proposta)"
+                    >
+                      <BriefcaseBusiness className="h-3 w-3 shrink-0" />
+                      <span>Kit Pré-Preparado</span>
+                    </Button>
+                  )}
                   {onVerDossie && (
                     <Button
                       type="button"
@@ -1475,6 +1626,15 @@ export default function CalendarTab({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AutopilotKitModal
+        kit={kitModalAberto}
+        open={Boolean(kitModalAberto)}
+        onOpenChange={(open) => {
+          if (!open) setKitModalAberto(null);
+        }}
+        onKitUpdated={(kitAtualizado) => setKitModalAberto(kitAtualizado)}
+      />
     </div>
   );
 }

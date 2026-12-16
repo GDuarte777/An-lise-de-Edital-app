@@ -113,6 +113,8 @@ export function marcarDisputaExcluida(id: string): void {
 }
 
 const VERIFICADAS_STORAGE_KEY = "aip_disputas_verificadas";
+const ANALISADAS_IA_STORAGE_KEY = "aip_disputas_analisadas_ia";
+export const SELO_ANALISADO_POR_IA_PREFIXO = "[Analisado por IA";
 
 export function lerDisputasVerificadas(): Set<string> {
   try {
@@ -141,6 +143,117 @@ export function definirDisputaVerificadaLocal(id: string, verificado: boolean): 
   }
 }
 
+export function lerDisputasAnalisadasPorIA(): Set<string> {
+  try {
+    const raw = localStorage.getItem(ANALISADAS_IA_STORAGE_KEY);
+    if (!raw) return new Set<string>();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter(Boolean).map(String)) : new Set<string>();
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function definirDisputaAnalisadaPorIALocal(id: string, analisadoPorIA: boolean): void {
+  const strId = String(id || "").trim();
+  if (!strId) return;
+  try {
+    const set = lerDisputasAnalisadasPorIA();
+    if (analisadoPorIA) {
+      set.add(strId);
+    } else {
+      set.delete(strId);
+    }
+    localStorage.setItem(ANALISADAS_IA_STORAGE_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function ehDisputaAnalisadaPorIA(
+  row?: Pick<DisputaRow, "id" | "analisadoPorIA" | "observacoes"> | null,
+  analisadasCache?: Set<string>
+): boolean {
+  if (!row) return false;
+  if (row.analisadoPorIA === true) return true;
+  if (typeof row.observacoes === "string" && row.observacoes.includes(SELO_ANALISADO_POR_IA_PREFIXO)) {
+    return true;
+  }
+  const cache = analisadasCache ?? lerDisputasAnalisadasPorIA();
+  return Boolean(row.id && cache.has(String(row.id)));
+}
+
+const RISCOS_ARMADILHAS_STORAGE_KEY = "aip_disputas_riscos_armadilhas";
+
+export interface MetadadosRiscoDisputa {
+  nivelRiscoArmadilhas: "baixo" | "medio" | "alto";
+  armadilhasResumo: string;
+  autopilotDisputaId?: string;
+}
+
+export function lerRiscosArmadilhasLocais(): Record<string, MetadadosRiscoDisputa> {
+  try {
+    const raw = localStorage.getItem(RISCOS_ARMADILHAS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function definirRiscoArmadilhasLocal(
+  id: string,
+  meta: MetadadosRiscoDisputa
+): void {
+  const strId = String(id || "").trim();
+  if (!strId) return;
+  try {
+    const map = lerRiscosArmadilhasLocais();
+    map[strId] = meta;
+    localStorage.setItem(RISCOS_ARMADILHAS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function obterRiscoArmadilhasDisputa(
+  row?: Pick<DisputaRow, "id" | "nivelRiscoArmadilhas" | "armadilhasResumo" | "autopilotDisputaId" | "observacoes"> | null,
+  cache?: Record<string, MetadadosRiscoDisputa>
+): MetadadosRiscoDisputa | null {
+  if (!row) return null;
+  if (row.nivelRiscoArmadilhas && row.nivelRiscoArmadilhas !== "baixo") {
+    return {
+      nivelRiscoArmadilhas: row.nivelRiscoArmadilhas,
+      armadilhasResumo: row.armadilhasResumo || "Alerta de risco detectado no edital.",
+      autopilotDisputaId: row.autopilotDisputaId,
+    };
+  }
+  const map = cache ?? lerRiscosArmadilhasLocais();
+  if (row.id && map[row.id] && map[row.id].nivelRiscoArmadilhas !== "baixo") {
+    return map[row.id];
+  }
+  if (typeof row.observacoes === "string") {
+    const matchAlto = row.observacoes.match(/\[ALERTA RISCO ALTO:\s*([^\]]+)\]/i);
+    if (matchAlto) {
+      return {
+        nivelRiscoArmadilhas: "alto",
+        armadilhasResumo: matchAlto[1].trim(),
+        autopilotDisputaId: row.autopilotDisputaId,
+      };
+    }
+    const matchMedio = row.observacoes.match(/\[ALERTA RISCO MÉDIO:\s*([^\]]+)\]/i);
+    if (matchMedio) {
+      return {
+        nivelRiscoArmadilhas: "medio",
+        armadilhasResumo: matchMedio[1].trim(),
+        autopilotDisputaId: row.autopilotDisputaId,
+      };
+    }
+  }
+  return null;
+}
+
 export function mesclarDisputasComPendentesLocais(
   dbRows: DisputaRow[],
   localRows: DisputaRow[]
@@ -148,26 +261,35 @@ export function mesclarDisputasComPendentesLocais(
   const excluidasIds = lerDisputasExcluidas();
   const pendentesIds = lerDisputasPendentesSync();
   const verificadasIds = lerDisputasVerificadas();
+  const analisadasIaIds = lerDisputasAnalisadasPorIA();
+  const riscosLocais = lerRiscosArmadilhasLocais();
 
   const excluidasNoBanco = dbRows
     .map((r) => r.id)
     .filter((id) => Boolean(id) && excluidasIds.has(id));
 
-  const aplicarVerificado = (r: DisputaRow): DisputaRow => ({
-    ...r,
-    verificado: typeof r.verificado === "boolean" ? r.verificado : verificadasIds.has(r.id),
-  });
+  const aplicarFlagsLocais = (r: DisputaRow): DisputaRow => {
+    const riscoLocal = riscosLocais[r.id];
+    return {
+      ...r,
+      verificado: typeof r.verificado === "boolean" ? r.verificado : verificadasIds.has(r.id),
+      analisadoPorIA: ehDisputaAnalisadaPorIA(r, analisadasIaIds),
+      nivelRiscoArmadilhas: r.nivelRiscoArmadilhas || riscoLocal?.nivelRiscoArmadilhas,
+      armadilhasResumo: r.armadilhasResumo || riscoLocal?.armadilhasResumo,
+      autopilotDisputaId: r.autopilotDisputaId || riscoLocal?.autopilotDisputaId,
+    };
+  };
 
   const dbFiltradas = dbRows
     .filter((r) => !excluidasIds.has(r.id))
-    .map(aplicarVerificado);
+    .map(aplicarFlagsLocais);
 
   if (pendentesIds.size === 0 || localRows.length === 0) {
     return { rows: dbFiltradas, pendentesReenviar: [], excluidasNoBanco };
   }
 
   const localById = new Map(
-    localRows.filter((r) => !excluidasIds.has(r.id)).map((r) => [r.id, aplicarVerificado(r)])
+    localRows.filter((r) => !excluidasIds.has(r.id)).map((r) => [r.id, aplicarFlagsLocais(r)])
   );
   const dbIds = new Set(dbFiltradas.map((r) => r.id));
   const pendentesReenviar: DisputaRow[] = [];
@@ -189,7 +311,7 @@ export function mesclarDisputasComPendentesLocais(
       pendentesIds.has(localRow.id) &&
       !dbIds.has(localRow.id)
     ) {
-      const normalizada = aplicarVerificado(localRow);
+      const normalizada = aplicarFlagsLocais(localRow);
       merged.unshift(normalizada);
       pendentesReenviar.push(normalizada);
     }

@@ -5,9 +5,23 @@ import {
   DossieParametroOficial,
   DossiePontoAtencao,
   DossieChecklistCategoria,
+  DossieSecaoPersonalizada,
 } from "../types";
 import { resolverCapagPorOrgaoOuLocal } from "./capagData";
 import { normalizarCodigoUasg, extrairCodigoUasg } from "./identificacaoEdital";
+import { normalizeSecoesPersonalizadas } from "./dossieForenseServer";
+
+export function formatarTituloSecaoNumerada(
+  numero: number,
+  tituloBruto: string | undefined,
+  fallbackSemNumero: string
+): string {
+  const limpo = String(tituloBruto || fallbackSemNumero)
+    .trim()
+    .replace(/^\d+[\.\)\-–]\s*/, "")
+    .trim();
+  return `${numero}. ${limpo || fallbackSemNumero}`;
+}
 
 export interface TemaDossieConfig {
   id: "emerald" | "terracotta" | "navy";
@@ -380,12 +394,22 @@ export function construirDossieExecutivo(
   const uasg = extrairUasgEdital(edital);
   const dataSessao = ic.dataHoraSessao || "Consultar cronograma oficial no portal";
 
-  // Diagnóstico CAPAG do órgão comprador
+  // Diagnóstico CAPAG do órgão comprador (priorizando o Município da disputa)
   const capagEnte = resolverCapagPorOrgaoOuLocal({
     uf: pncpMeta.uf,
     municipio: pncpMeta.municipio,
-    orgao: `${orgao} ${edital.rawText || ""}`,
+    codigoIbge: pncpMeta.codigoIbge,
+    orgao,
+    unidade: pncpMeta.unidade,
+    enderecoEntrega: edital.logisticaCronograma?.enderecoEntrega,
+    textoApoio: edital.rawText,
+    esferaId: pncpMeta.esferaId,
+    priorizarMunicipio: true,
   });
+  const capagRotuloEnte =
+    capagEnte.esfera === "Município"
+      ? `Município de ${capagEnte.nome}/${capagEnte.uf}`
+      : capagEnte.nome;
 
   const categoriaKicker = inferirCategoriaKicker(edital);
   const modalidadeUpper = modalidade.toUpperCase();
@@ -424,7 +448,7 @@ export function construirDossieExecutivo(
     edital.prazoPagamento ||
     "Até 30 dias após recebimento definitivo e ateste da Nota Fiscal";
 
-  const sintesePadrao = `Contratação via **${modalidade}${numCertame ? ` (${numCertame})` : ""}** conduzida por **${orgao}**, tendo como objeto **${objetoResumo}** (${itensAtivos.length} ${itensAtivos.length === 1 ? "item mapeado" : "itens mapeados"}${somaQuantidades > 0 ? `, totalizando **${somaQuantidades.toLocaleString("pt-BR")} unidades**` : ""}), com valor global estimado de **${valorEstimadoTexto}**. Prazo de entrega de **${prazoEntrega}** e pagamento previsto em **${prazoPagamento}** (Comprador classificado com **CAPAG Nota ${capagEnte.notaCapag} — ${capagEnte.veredito.statusPagador}**).`;
+  const sintesePadrao = `Contratação via **${modalidade}${numCertame ? ` (${numCertame})` : ""}** conduzida por **${orgao}**, tendo como objeto **${objetoResumo}** (${itensAtivos.length} ${itensAtivos.length === 1 ? "item mapeado" : "itens mapeados"}${somaQuantidades > 0 ? `, totalizando **${somaQuantidades.toLocaleString("pt-BR")} unidades**` : ""}), com valor global estimado de **${valorEstimadoTexto}**. Prazo de entrega de **${prazoEntrega}** e pagamento previsto em **${prazoPagamento}** (${capagRotuloEnte} classificado com **CAPAG Nota ${capagEnte.notaCapag} — ${capagEnte.veredito.statusPagador}**).`;
 
   const dadosOficiaisPadrao: DossieParametroOficial[] = [
     {
@@ -468,7 +492,7 @@ export function construirDossieExecutivo(
     },
     {
       parametro: "Recebimento, Pagamento e CAPAG",
-      regra: `**${prazoPagamento}**. Diagnóstico fiscal Tesouro Nacional (STN): **CAPAG ${capagEnte.notaCapag} (${capagEnte.veredito.statusPagador})** — ${capagEnte.veredito.estrategiaComercial}`,
+      regra: `**${prazoPagamento}**. Diagnóstico fiscal Tesouro Nacional (STN) — **${capagRotuloEnte}**: **CAPAG ${capagEnte.notaCapag} (${capagEnte.veredito.statusPagador})** — ${capagEnte.veredito.estrategiaComercial}`,
     },
     {
       parametro: "Garantia, Amostras e Subcontratação",
@@ -530,13 +554,16 @@ export function construirDossieExecutivo(
   // Se o edital já possui dossieExecutivo vindo da IA ou editado pelo usuário, mescla com segurança
   const existente = edital.dossieExecutivo;
   if (existente && typeof existente === "object") {
+    const secoesNorm = normalizeSecoesPersonalizadas(existente.secoesPersonalizadas);
     return {
       kicker: existente.kicker || kickerPadrao,
       titulo: existente.titulo || tituloPadrao,
       subtituloOrgao: existente.subtituloOrgao || subtituloPadrao,
+      naturezaObjeto: existente.naturezaObjeto || undefined,
+      auditoriaAprofundada: Boolean(existente.auditoriaAprofundada),
       sinteseTitulo: existente.sinteseTitulo || "SÍNTESE ESTRATÉGICA DA OPORTUNIDADE",
       sinteseTexto: existente.sinteseTexto || sintesePadrao,
-      secao1Titulo: existente.secao1Titulo || "1. Dados Oficiais, Valores, Prazo e Local de Entrega",
+      secao1Titulo: existente.secao1Titulo || "1. Dados Oficiais, Governança Contratual, Valores e Prazos",
       colunaRegraTitulo:
         existente.colunaRegraTitulo ||
         `Regra Oficial do Edital / Termo de Referência${numCertame ? ` (${numCertame})` : ""}`,
@@ -553,13 +580,14 @@ export function construirDossieExecutivo(
         existente.especificacaoComum !== undefined
           ? existente.especificacaoComum
           : edital.descricaoProduto || "",
+      secoesPersonalizadas: secoesNorm,
       secao3Titulo:
-        existente.secao3Titulo || '3. Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital',
+        existente.secao3Titulo || 'Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital',
       pontosAtencao:
         Array.isArray(existente.pontosAtencao) && existente.pontosAtencao.length > 0
           ? existente.pontosAtencao
           : pontosAtencaoPadrao,
-      secao4Titulo: existente.secao4Titulo || "4. Checklist Rápido de Habilitação e Proposta",
+      secao4Titulo: existente.secao4Titulo || "Checklist Completo de Habilitação e Proposta",
       checklistCategorizado:
         Array.isArray(existente.checklistCategorizado) && existente.checklistCategorizado.length > 0
           ? existente.checklistCategorizado
@@ -573,18 +601,21 @@ export function construirDossieExecutivo(
     kicker: kickerPadrao,
     titulo: tituloPadrao,
     subtituloOrgao: subtituloPadrao,
+    naturezaObjeto: undefined,
+    auditoriaAprofundada: false,
     sinteseTitulo: "SÍNTESE ESTRATÉGICA DA OPORTUNIDADE",
     sinteseTexto: sintesePadrao,
-    secao1Titulo: "1. Dados Oficiais, Valores, Prazo e Local de Entrega",
+    secao1Titulo: "1. Dados Oficiais, Governança Contratual, Valores e Prazos",
     colunaRegraTitulo: `Regra Oficial do Edital / Termo de Referência${numCertame ? ` (${numCertame})` : ""}`,
     dadosOficiais: dadosOficiaisPadrao,
     secao2Titulo: `2. Planilha de Itens, Quantitativos e Valores Máximos (${
       itensAtivos.length === 1 ? "Item Único" : `${itensAtivos.length} Itens`
     })`,
     especificacaoComum: edital.descricaoProduto || "",
-    secao3Titulo: '3. Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital',
+    secoesPersonalizadas: [],
+    secao3Titulo: 'Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital',
     pontosAtencao: pontosAtencaoPadrao,
-    secao4Titulo: "4. Checklist Rápido de Habilitação e Proposta",
+    secao4Titulo: "Checklist Completo de Habilitação e Proposta",
     checklistCategorizado: checklistPadrao,
     rodapeTexto: rodapePadrao,
     temaCor: "emerald",
@@ -769,6 +800,18 @@ export function gerarPdfDossieExecutivo(
   );
   const subtituloLinhas = quebrarTokensEmLinhas(doc, subtituloTokens, contentWidth, 9.5);
   y = desenharLinhasDeTokens(doc, subtituloLinhas, marginX, y, 9.5, 4.4);
+
+  if (dossie.naturezaObjeto && dossie.naturezaObjeto.trim()) {
+    const natTokens = tokenizarTextoComNegrito(
+      `**Natureza da Contratação:** ${dossie.naturezaObjeto.trim()}${
+        dossie.auditoriaAprofundada ? "  •  Auditoria Forense Adaptativa" : ""
+      }`,
+      [100, 116, 139],
+      tema.primaryRgb
+    );
+    const natLinhas = quebrarTokensEmLinhas(doc, natTokens, contentWidth, 8.6);
+    y = desenharLinhasDeTokens(doc, natLinhas, marginX, y + 0.6, 8.6, 4.0);
+  }
   y += 2.5;
 
   // Linha divisória institucional
@@ -875,7 +918,10 @@ export function gerarPdfDossieExecutivo(
     doc.setFontSize(9);
     const paramLines = doc.splitTextToSize(row.parametro || "", col1W - 6);
 
-    const regraTokens = tokenizarTextoComNegrito(row.regra || "—", [30, 41, 59], [15, 23, 42]);
+    const textoRegraComRef = row.referencia
+      ? `${row.regra || "—"} (Ref.: ${row.referencia})`
+      : row.regra || "—";
+    const regraTokens = tokenizarTextoComNegrito(textoRegraComRef, [30, 41, 59], [15, 23, 42]);
     const regraLines = quebrarTokensEmLinhas(doc, regraTokens, col2W - 6, 9);
 
     const lineCount = Math.max(paramLines.length, regraLines.length, 1);
@@ -1085,14 +1131,218 @@ export function gerarPdfDossieExecutivo(
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // SEÇÃO 3: PONTOS DE ATENÇÃO ("PEGADINHAS") E RISCOS CRÍTICOS DO EDITAL
+  // SEÇÕES PERSONALIZADAS ADAPTATIVAS (3 .. 2 + N) — AUDITORIA FORENSE DO OBJETO
   // ─────────────────────────────────────────────────────────────────────────
+  const secoesPersonalizadas: DossieSecaoPersonalizada[] = Array.isArray(dossie.secoesPersonalizadas)
+    ? dossie.secoesPersonalizadas
+    : [];
+
+  let proximoNumeroSecao = 3;
+
+  const ehCelulaNumericaPdf = (valor: string): boolean => {
+    const s = String(valor || "").trim();
+    if (!s || s === "—") return false;
+    return /^(?:R\$\s*)?[\d.,]+(?:\s*(?:%|km|h|horas?|dias?|meses?|m²|un|\/km|\/mês|\/dia))?$/i.test(s);
+  };
+
+  for (const sec of secoesPersonalizadas) {
+    const secNum = proximoNumeroSecao++;
+    ensureSpace(24);
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12.2);
+    doc.setTextColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
+    const tituloSecLines = doc.splitTextToSize(`${secNum}. ${sec.titulo}`, contentWidth);
+    doc.text(tituloSecLines, marginX, y);
+    y += tituloSecLines.length * 5.0 + 0.5;
+    doc.setDrawColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
+    doc.setLineWidth(0.35);
+    doc.line(marginX, y, marginX + contentWidth, y);
+    y += 3.2;
+
+    // Subtítulo e/ou referência de cláusulas (unboxed metadata line)
+    const metaPartes = [
+      sec.subtitulo ? sec.subtitulo.trim() : "",
+      sec.referenciaClausulas ? `Ref.: ${sec.referenciaClausulas.trim()}` : "",
+    ].filter(Boolean);
+    if (metaPartes.length > 0) {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      doc.setTextColor(100, 116, 139);
+      const metaLines = doc.splitTextToSize(metaPartes.join("  •  "), contentWidth);
+      ensureSpace(metaLines.length * 4 + 3);
+      doc.text(metaLines, marginX, y + 1.5);
+      y += metaLines.length * 3.9 + 2.5;
+    }
+
+    if (sec.tipo === "tabela_parametros" && Array.isArray(sec.itens) && sec.itens.length > 0) {
+      const pCol1W = 54;
+      const pCol2W = contentWidth - pCol1W;
+
+      const drawParamHeader = () => {
+        doc.setFillColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
+        doc.rect(marginX, y, contentWidth, 7.6, "F");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.8);
+        doc.setTextColor(255, 255, 255);
+        doc.text("Parâmetro Específico", marginX + 3, y + 5.1);
+        doc.text("Regra / Condição Oficial do Edital", marginX + pCol1W + 3, y + 5.1);
+        y += 7.6;
+      };
+
+      ensureSpace(16);
+      drawParamHeader();
+
+      for (let i = 0; i < sec.itens.length; i++) {
+        const item = sec.itens[i];
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.8);
+        const rotuloLines = doc.splitTextToSize(item.rotulo || "", pCol1W - 6);
+
+        const valorComRef = item.referencia
+          ? `${item.valor || "—"} (Ref.: ${item.referencia})`
+          : item.valor || "—";
+        const valorTokens = tokenizarTextoComNegrito(valorComRef, [30, 41, 59], [15, 23, 42]);
+        const valorLines = quebrarTokensEmLinhas(doc, valorTokens, pCol2W - 6, 8.8);
+
+        const lineH = 4.2;
+        const rowH = Math.max(rotuloLines.length, valorLines.length, 1) * lineH + 4.2;
+
+        ensureSpace(rowH, drawParamHeader);
+
+        doc.setFillColor(i % 2 === 1 ? 248 : 255, i % 2 === 1 ? 250 : 255, i % 2 === 1 ? 252 : 255);
+        doc.setDrawColor(203, 213, 225);
+        doc.setLineWidth(0.2);
+        doc.rect(marginX, y, pCol1W, rowH, "FD");
+        doc.rect(marginX + pCol1W, y, pCol2W, rowH, "FD");
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.8);
+        doc.setTextColor(15, 23, 42);
+        doc.text(rotuloLines, marginX + 3, y + 4.8);
+
+        desenharLinhasDeTokens(doc, valorLines, marginX + pCol1W + 3, y + 4.8, 8.8, lineH);
+        y += rowH;
+      }
+      y += 7;
+    } else if (
+      sec.tipo === "tabela_comparativa" &&
+      Array.isArray(sec.colunas) &&
+      sec.colunas.length >= 2 &&
+      Array.isArray(sec.linhas) &&
+      sec.linhas.length > 0
+    ) {
+      const cols = sec.colunas;
+      // Calcula pesos de largura com base no comprimento médio do conteúdo de cada coluna
+      const pesos = cols.map((col, cIdx) => {
+        const sampleLens = [
+          col.length,
+          ...sec.linhas!.slice(0, 12).map((l) => String(l[cIdx] || "").length),
+        ];
+        const avg = sampleLens.reduce((a, b) => a + b, 0) / sampleLens.length;
+        return Math.max(12, Math.min(48, avg));
+      });
+      const somaPesos = pesos.reduce((a, b) => a + b, 0) || cols.length;
+      const colWidths = pesos.map((p) => (p / somaPesos) * contentWidth);
+      const fontSizeComp = cols.length >= 5 ? 8.0 : 8.6;
+
+      const drawCompHeader = () => {
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(fontSizeComp);
+        const headerWrapped = cols.map((c, idx) => doc.splitTextToSize(c, Math.max(10, colWidths[idx] - 4)));
+        const maxHLines = Math.max(...headerWrapped.map((h) => h.length), 1);
+        const headerH = maxHLines * 3.8 + 4.0;
+
+        doc.setFillColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
+        doc.rect(marginX, y, contentWidth, headerH, "F");
+        doc.setTextColor(255, 255, 255);
+
+        let cx = marginX;
+        for (let cIdx = 0; cIdx < cols.length; cIdx++) {
+          doc.text(headerWrapped[cIdx], cx + 2.2, y + 4.5);
+          cx += colWidths[cIdx];
+        }
+        y += headerH;
+      };
+
+      ensureSpace(18);
+      drawCompHeader();
+
+      for (let rIdx = 0; rIdx < sec.linhas.length; rIdx++) {
+        const linha = sec.linhas[rIdx];
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(fontSizeComp);
+        const cellsWrapped = cols.map((_, cIdx) => {
+          const val = String(linha[cIdx] ?? "—").replace(/\*\*/g, "");
+          return doc.splitTextToSize(val, Math.max(10, colWidths[cIdx] - 4.4));
+        });
+        const maxLines = Math.max(...cellsWrapped.map((c) => c.length), 1);
+        const lineH = 3.9;
+        const rowH = maxLines * lineH + 3.8;
+
+        ensureSpace(rowH, drawCompHeader);
+
+        doc.setFillColor(rIdx % 2 === 1 ? 248 : 255, rIdx % 2 === 1 ? 250 : 255, rIdx % 2 === 1 ? 252 : 255);
+        doc.setDrawColor(203, 213, 225);
+        doc.setLineWidth(0.2);
+
+        let cx = marginX;
+        for (let cIdx = 0; cIdx < cols.length; cIdx++) {
+          doc.rect(cx, y, colWidths[cIdx], rowH, "FD");
+          const rawVal = String(linha[cIdx] ?? "—").replace(/\*\*/g, "");
+          const isNum = cIdx > 0 && ehCelulaNumericaPdf(rawVal);
+          doc.setFont("helvetica", cIdx === 0 ? "bold" : "normal");
+          doc.setFontSize(fontSizeComp);
+          doc.setTextColor(cIdx === 0 ? 15 : 30, cIdx === 0 ? 23 : 41, cIdx === 0 ? 42 : 59);
+          if (isNum) {
+            doc.text(cellsWrapped[cIdx], cx + colWidths[cIdx] - 2.2, y + 4.4, { align: "right" });
+          } else {
+            doc.text(cellsWrapped[cIdx], cx + 2.2, y + 4.4);
+          }
+          cx += colWidths[cIdx];
+        }
+        y += rowH;
+      }
+      y += 7;
+    } else if (sec.tipo === "lista_regras" && Array.isArray(sec.topicos) && sec.topicos.length > 0) {
+      y += 1.5;
+      for (let tIdx = 0; tIdx < sec.topicos.length; tIdx++) {
+        const tp = sec.topicos[tIdx];
+        const cabecalho = `**${tp.titulo}${tp.referencia ? ` (${tp.referencia})` : ""}:** ${tp.detalhe}`;
+        const tokensTp = tokenizarTextoComNegrito(cabecalho, [30, 41, 59], [15, 23, 42]);
+        const bulletIndent = 4.5;
+        const linhasTp = quebrarTokensEmLinhas(doc, tokensTp, contentWidth - bulletIndent, 9.3);
+        const lineH = 4.4;
+        const blockH = linhasTp.length * lineH + 2.4;
+
+        ensureSpace(blockH);
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9.5);
+        doc.setTextColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
+        doc.text("•", marginX + 0.5, y);
+
+        y = desenharLinhasDeTokens(doc, linhasTp, marginX + bulletIndent, y, 9.3, lineH);
+        y += 2.2;
+      }
+      y += 5;
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // PONTOS DE ATENÇÃO ("PEGADINHAS") E RISCOS CRÍTICOS DO EDITAL
+  // ─────────────────────────────────────────────────────────────────────────
+  const numSecaoPontos = proximoNumeroSecao++;
   ensureSpace(22);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12.5);
   doc.setTextColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
   doc.text(
-    dossie.secao3Titulo || '3. Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital',
+    formatarTituloSecaoNumerada(
+      numSecaoPontos,
+      dossie.secao3Titulo,
+      'Pontos de Atenção ("Pegadinhas") e Riscos Críticos do Edital'
+    ),
     marginX,
     y
   );
@@ -1104,7 +1354,8 @@ export function gerarPdfDossieExecutivo(
 
   for (let i = 0; i < dossie.pontosAtencao.length; i++) {
     const pa = dossie.pontosAtencao[i];
-    const cabecalhoVermelho = `${pa.prefixo || `PONTO DE ATENÇÃO ${i + 1}`} — ${pa.titulo}: `;
+    const refSufixo = pa.referencia ? ` [${pa.referencia}]` : "";
+    const cabecalhoVermelho = `${pa.prefixo || `PONTO DE ATENÇÃO ${i + 1}`} — ${pa.titulo}${refSufixo}: `;
 
     // Tokens em vermelho negrito para o título do Ponto de Atenção
     const redWords = cabecalhoVermelho.split(/(\s+)/).filter(Boolean);
@@ -1138,13 +1389,22 @@ export function gerarPdfDossieExecutivo(
   y += 4;
 
   // ─────────────────────────────────────────────────────────────────────────
-  // SEÇÃO 4: CHECKLIST RÁPIDO DE HABILITAÇÃO E PROPOSTA
+  // CHECKLIST COMPLETO DE HABILITAÇÃO E PROPOSTA
   // ─────────────────────────────────────────────────────────────────────────
+  const numSecaoChecklist = proximoNumeroSecao++;
   ensureSpace(22);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12.5);
   doc.setTextColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
-  doc.text(dossie.secao4Titulo || "4. Checklist Rápido de Habilitação e Proposta", marginX, y);
+  doc.text(
+    formatarTituloSecaoNumerada(
+      numSecaoChecklist,
+      dossie.secao4Titulo,
+      "Checklist Completo de Habilitação e Proposta"
+    ),
+    marginX,
+    y
+  );
   y += 2.2;
   doc.setDrawColor(tema.primaryRgb[0], tema.primaryRgb[1], tema.primaryRgb[2]);
   doc.setLineWidth(0.35);
@@ -1153,7 +1413,8 @@ export function gerarPdfDossieExecutivo(
 
   for (let i = 0; i < dossie.checklistCategorizado.length; i++) {
     const cat = dossie.checklistCategorizado[i];
-    const textoCombinado = `**${cat.categoria}:** ${cat.descricao}`;
+    const refTxt = cat.referencia ? ` (${cat.referencia})` : "";
+    const textoCombinado = `**${cat.categoria}${refTxt}:** ${cat.descricao}`;
     const tokensCat = tokenizarTextoComNegrito(textoCombinado, [30, 41, 59], [15, 23, 42]);
     const bulletIndent = 4.5;
     const linhasCat = quebrarTokensEmLinhas(doc, tokensCat, contentWidth - bulletIndent, 9.6);

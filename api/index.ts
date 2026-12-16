@@ -1,5 +1,5 @@
 import express from "express";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 
 const SUPABASE_URL_DEFAULT =
@@ -142,8 +142,8 @@ function pruneExpiredChunkUploads(): void {
   }
 }
 
-const DEFAULT_DOCUMENT_CHAR_BUDGET = Number(process.env.MAX_DOCUMENT_CHARS || 160_000);
-const PROGRESSIVE_COMPACTION_TIERS = [85_000, 45_000, 24_000] as const;
+const DEFAULT_DOCUMENT_CHAR_BUDGET = Number(process.env.MAX_DOCUMENT_CHARS || 220_000);
+const PROGRESSIVE_COMPACTION_TIERS = [110_000, 55_000, 28_000] as const;
 const MAX_INLINE_BINARY_BYTES = 15 * 1024 * 1024;
 const FILES_API_THRESHOLD_BYTES = 4 * 1024 * 1024;
 
@@ -200,21 +200,43 @@ const SINAIS_RELEVANCIA_EDITAL = [
   /\blote\s*n?[ºo°]?\s*\d+/gi,
   /\bquantidade\b/gi,
   /\bunidade(?:\s+de\s+medida)?\b/gi,
-  /\bvalor\s+(?:unit[áa]rio|total|estimado|m[áa]ximo)\b/gi,
-  /\bplanilha\b/gi,
+  /\bvalor\s+(?:unit[áa]rio|total|estimado|m[áa]ximo|global|mensal|di[áa]ri[oa])\b/gi,
+  /\bplanilha(?:\s+de\s+custos|\s+or[çc]ament[áa]ria)?\b/gi,
   /r\$\s*\d/gi,
   /termo\s+de\s+refer[êe]ncia/gi,
+  /\bestudo\s+t[ée]cnico\s+preliminar\b|\betp\b/gi,
+  /\bminuta\s+(?:de|do)\s+contrato\b/gi,
   /\banexo\s+[ivx\d]+\b/gi,
   /\bespecifica[çc][õo]es?\s+t[ée]cnicas?\b/gi,
   /\bdescri[çc][ãa]o\s+do\s+objeto\b/gi,
   /\bhabilita[çc][ãa]o\b/gi,
-  /\bqualifica[çc][ãa]o\s+t[ée]cnica\b/gi,
+  /\bqualifica[çc][ãa]o\s+(?:t[ée]cnica|econ[ôo]mic)/gi,
   /\batestado\b/gi,
-  /\bprazo\s+de\s+(?:entrega|execu[çc][ãa]o|pagamento)\b/gi,
-  /\bamostra\b/gi,
+  /\bprazo\s+de\s+(?:entrega|execu[çc][ãa]o|pagamento|substitui[çc][ãa]o|atendimento)\b/gi,
+  /\bamostra\b|\bprova\s+de\s+conceito\b|\bpoc\b/gi,
   /\bgarantia\b/gi,
   /\bcarta\s+de\s+solidariedade\b/gi,
   /\buasg\b/gi,
+  /\b(?:km|quilometragem|quil[ôo]metro(?:s)?\s+rodado|km\s+excedente|km\s+livre)\b/gi,
+  /\bfranquia\b/gi,
+  /\bdi[áa]ria(?:s)?\b/gi,
+  /\bcombust[íi]vel\b|\babastecimento\b/gi,
+  /\bmotorista\b|\bcondutor\b/gi,
+  /\bseguro\b|\bsinistro\b|\bped[áa]gio\b|\bipva\b|\blicenciamento\b/gi,
+  /\bmanuten[çc][ãa]o\s+(?:preventiva|corretiva)?\b|\brevis[ãa]o\b|\brastreamento\b|\btelemetria\b/gi,
+  /\bsubstitui[çc][ãa]o\s+(?:do\s+ve[íi]culo|imediata|em\s+caso)\b|\bano\s+de\s+fabrica[çc][ãa]o\b/gi,
+  /\bimr\b|\binstrumento\s+de\s+medi[çc][ãa]o\b|\bans\b|\bsla\b|\bn[íi]vel\s+de\s+servi[çc]o\b/gi,
+  /\bglosa(?:s)?\b|\bdesconto\s+na\s+fatura\b/gi,
+  /\bbdi\b|\bencargos\s+sociais\b|\bcct\b|\bconven[çc][ãa]o\s+coletiva\b/gi,
+  /\bposto(?:s)?\s+de\s+trabalho\b|\bescala\b|\bjornada\b|\buniforme\b|\binsumo(?:s)?\b/gi,
+  /\bsinapi\b|\bsicro\b|\bcronograma\s+f[íi]sico\b|\bmedi[çc][ãa]o\b|\bart\b|\brrt\b|\bacervo\s+t[ée]cnico\b/gi,
+  /\buptime\b|\bdisponibilidade\b|\bchamado\b|\bsuporte\b|\blicen[çc]a\b|\blgpd\b|\bimplanta[çc][ãa]o\b/gi,
+  /\bvig[êe]ncia\b|\bprorroga[çc][ãa]o\b|\breajuste\b|\brepactua[çc][ãa]o\b|\bipca\b|\bigp-?m\b|\binpc\b/gi,
+  /\bmulta(?:s)?\b|\bpenalidade(?:s)?\b|\bsan[çc][õo]es?\b/gi,
+  /\bsubcontrata[çc][ãa]o\b|\bcons[óo]rcio\b|\bata\s+de\s+registro\b|\bades[ãa]o\b|\bcarona\b/gi,
+  /\bobriga[çc][õo]es\s+da\s+contratada\b|\bobriga[çc][õo]es\s+do\s+contratante\b/gi,
+  /\bpagamento\b|\bfaturamento\b|\bcrit[ée]rio\s+de\s+julgamento\b|\bmodo\s+de\s+disputa\b/gi,
+  /\bvistoria\b|\bvisita\s+t[ée]cnica\b|\bvalidade\s+m[íi]nima\b|\bpedido\s+m[íi]nimo\b|\banvisa\b|\binmetro\b/gi,
 ];
 
 function cleanExtractedDocumentText(rawText: string): string {
@@ -1583,6 +1605,55 @@ function normalizeEditalAnalysisObject(parsedData: any, rawTextInput = ""): any 
   result.prazoPagamento = textoOuNulo(result.prazoPagamento) || result.viabilidadeFinanceira.prazoPagamento;
   result.descricaoProduto = textoOuNulo(result.descricaoProduto) || NAO_IDENTIFICADO;
 
+  if (result.dossieExecutivo && typeof result.dossieExecutivo === "object") {
+    const deNorm: any = { ...result.dossieExecutivo };
+    const naturezaLimpa = textoOuNulo(deNorm.naturezaObjeto);
+    if (naturezaLimpa && !ehPlaceholder(naturezaLimpa)) {
+      deNorm.naturezaObjeto = naturezaLimpa;
+    } else {
+      delete deNorm.naturezaObjeto;
+    }
+    if (Array.isArray(deNorm.dadosOficiais)) {
+      deNorm.dadosOficiais = deNorm.dadosOficiais
+        .filter((d: any) => d && typeof d === "object" && textoOuNulo(d.parametro) && textoOuNulo(d.regra))
+        .map((d: any) => {
+          const ref = textoOuNulo(d.referencia || d.clausula);
+          return {
+            parametro: textoOuNulo(d.parametro),
+            regra: textoOuNulo(d.regra),
+            ...(ref ? { referencia: ref } : {}),
+          };
+        });
+    }
+    if (Array.isArray(deNorm.pontosAtencao)) {
+      deNorm.pontosAtencao = deNorm.pontosAtencao
+        .filter((p: any) => p && typeof p === "object" && (textoOuNulo(p.titulo) || textoOuNulo(p.descricao)))
+        .map((p: any, idx: number) => {
+          const ref = textoOuNulo(p.referencia || p.clausula);
+          return {
+            prefixo: textoOuNulo(p.prefixo) || `PONTO DE ATENÇÃO ${idx + 1}`,
+            titulo: textoOuNulo(p.titulo),
+            descricao: textoOuNulo(p.descricao),
+            ...(ref ? { referencia: ref } : {}),
+          };
+        });
+    }
+    if (Array.isArray(deNorm.checklistCategorizado)) {
+      deNorm.checklistCategorizado = deNorm.checklistCategorizado
+        .filter((c: any) => c && typeof c === "object" && textoOuNulo(c.categoria) && textoOuNulo(c.descricao))
+        .map((c: any) => {
+          const ref = textoOuNulo(c.referencia || c.clausula);
+          return {
+            categoria: textoOuNulo(c.categoria),
+            descricao: textoOuNulo(c.descricao),
+            ...(ref ? { referencia: ref } : {}),
+          };
+        });
+    }
+    deNorm.secoesPersonalizadas = normalizeSecoesPersonalizadasEdge(deNorm.secoesPersonalizadas);
+    result.dossieExecutivo = deNorm;
+  }
+
   const naoLocalizado = (valor: string) => !valor || valor === NAO_IDENTIFICADO || ehPlaceholder(valor);
   result.camposNaoIdentificados = [
     ...(result.itensEdital.length === 0 ? ["itens do edital"] : []),
@@ -1596,6 +1667,83 @@ function normalizeEditalAnalysisObject(parsedData: any, rawTextInput = ""): any 
   return result;
 }
 
+function textoLimpoEdge(valor: any): string {
+  const t = String(valor ?? "").trim();
+  if (!t) return "";
+  const baixo = t.toLowerCase();
+  if (baixo === "null" || baixo === "undefined" || baixo === "n/a" || baixo === "na") return "";
+  return t;
+}
+
+function ehPlaceholderGenericoEdge(valor: string): boolean {
+  return /^n[ãa]o\s+(especificad|identificad|informad|localizad|consta|h[áa]\b|aplic[áa]vel)/i.test(valor.trim());
+}
+
+function normalizeSecoesPersonalizadasEdge(raw: any): any[] {
+  if (!Array.isArray(raw)) return [];
+  const resultado: any[] = [];
+  const titulosVistos = new Set<string>();
+  for (let idx = 0; idx < raw.length; idx++) {
+    const sec = raw[idx];
+    if (!sec || typeof sec !== "object") continue;
+    const tituloBruto = textoLimpoEdge(sec.titulo);
+    if (!tituloBruto || ehPlaceholderGenericoEdge(tituloBruto)) continue;
+    const tituloSemNumero = tituloBruto.replace(/^\d+[\.\)\-–]\s*/, "").trim();
+    const chaveTitulo = tituloSemNumero.toLowerCase().slice(0, 60);
+    if (titulosVistos.has(chaveTitulo)) continue;
+
+    const subtitulo = textoLimpoEdge(sec.subtitulo) || undefined;
+    const referenciaClausulas = textoLimpoEdge(sec.referenciaClausulas || sec.referencia) || undefined;
+    const tipoBruto = String(sec.tipo || "").toLowerCase().trim();
+    let tipo = "tabela_parametros";
+    if (tipoBruto === "tabela_comparativa" || (Array.isArray(sec.colunas) && Array.isArray(sec.linhas))) {
+      tipo = "tabela_comparativa";
+    } else if (tipoBruto === "lista_regras" || (Array.isArray(sec.topicos) && sec.topicos.length > 0)) {
+      tipo = "lista_regras";
+    }
+    const id = textoLimpoEdge(sec.id) || `sec-adaptativa-${idx + 1}`;
+
+    if (tipo === "tabela_parametros") {
+      const itens = (Array.isArray(sec.itens) ? sec.itens : [])
+        .filter((it: any) => it && typeof it === "object")
+        .map((it: any) => ({
+          rotulo: textoLimpoEdge(it.rotulo || it.parametro || it.campo || it.nome),
+          valor: textoLimpoEdge(it.valor || it.regra || it.descricao || it.detalhe),
+          referencia: textoLimpoEdge(it.referencia || it.clausula || it.item) || undefined,
+        }))
+        .filter((it: any) => Boolean(it.rotulo) && Boolean(it.valor));
+      if (itens.length === 0) continue;
+      titulosVistos.add(chaveTitulo);
+      resultado.push({ id, titulo: tituloSemNumero, subtitulo, tipo, referenciaClausulas, itens });
+    } else if (tipo === "tabela_comparativa") {
+      const colunas = (Array.isArray(sec.colunas) ? sec.colunas : []).map(textoLimpoEdge).filter(Boolean);
+      const linhas = (Array.isArray(sec.linhas) ? sec.linhas : [])
+        .filter((l: any) => Array.isArray(l))
+        .map((l: any[]) => l.map((cell) => textoLimpoEdge(cell) || "—"))
+        .filter((l: string[]) => l.some((c) => c !== "—"));
+      if (colunas.length < 2 || linhas.length === 0) continue;
+      const linhasNorm = linhas.map((l: string[]) =>
+        l.length === colunas.length ? l : l.length > colunas.length ? l.slice(0, colunas.length) : [...l, ...Array(colunas.length - l.length).fill("—")]
+      );
+      titulosVistos.add(chaveTitulo);
+      resultado.push({ id, titulo: tituloSemNumero, subtitulo, tipo, referenciaClausulas, colunas, linhas: linhasNorm });
+    } else {
+      const topicos = (Array.isArray(sec.topicos) ? sec.topicos : [])
+        .filter((tp: any) => tp && typeof tp === "object")
+        .map((tp: any) => ({
+          titulo: textoLimpoEdge(tp.titulo || tp.rotulo || tp.regra),
+          detalhe: textoLimpoEdge(tp.detalhe || tp.descricao || tp.valor),
+          referencia: textoLimpoEdge(tp.referencia || tp.clausula || tp.item) || undefined,
+        }))
+        .filter((tp: any) => Boolean(tp.titulo) && Boolean(tp.detalhe));
+      if (topicos.length === 0) continue;
+      titulosVistos.add(chaveTitulo);
+      resultado.push({ id, titulo: tituloSemNumero, subtitulo, tipo, referenciaClausulas, topicos });
+    }
+  }
+  return resultado;
+}
+
 function buildEditalAnalysisPrompt(textInput: string, selectedItems?: any[]): string {
   const focusStr =
     Array.isArray(selectedItems) && selectedItems.length > 0
@@ -1604,14 +1752,18 @@ function buildEditalAnalysisPrompt(textInput: string, selectedItems?: any[]): st
           .join("\n")}\n`
       : "";
 
-  return `Você é um Analista Sênior de Licitações Públicas (Lei Federal nº 14.133/2021).
-Analise o Edital / Termo de Referência anexado e retorne EXCLUSIVAMENTE um objeto JSON válido com a estrutura completa abaixo (sem markdown \`\`\` fora do JSON).
+  return `Você é um Analista Sênior e Auditor Forense de Licitações Públicas (Lei Federal nº 14.133/2021).
+Analise em profundidade o Edital, Termo de Referência (TR), ETP e Minuta de Contrato anexados e retorne EXCLUSIVAMENTE um objeto JSON válido com a estrutura completa abaixo (sem markdown \`\`\` fora do JSON).
 
-REGRAS CRÍTICAS:
-1. FIDELIDADE ABSOLUTA AO EDITAL: Extraia apenas fatos reais do documento. Onde uma informação não constar no edital, escreva "Não especificado no edital".
-2. ITENS E LOTES ("itensEdital"): Liste TODOS os itens/lotes do edital com numero, descricao, quantidade (número), unidade e valorEstimado (valor unitário).
-3. VALORES: Em "viabilidadeFinanceira.valorEstimado", informe o valor global total estimado da licitação.
-4. DOCUMENTOS EXIGIDOS ("documentosExigidos"): Liste apenas os documentos e certidões exigidos para habilitação no edital.
+REGRAS CRÍTICAS DE EXCELÊNCIA E FIDELIDADE:
+1. FIDELIDADE ABSOLUTA AO DOCUMENTO: Extraia exclusivamente fatos reais do edital e seus anexos. Nunca invente valores, prazos ou exigências. Onde uma informação realmente não constar no documento, escreva "Não especificado no edital".
+2. NATUREZA DO OBJETO ("dossieExecutivo.naturezaObjeto"): Classifique com precisão o tipo real de contratação (ex.: "Locação de Veículos com Franquia de KM", "Prestação de Serviços Contínuos com Dedicação Exclusiva", "Obra/Reforma de Engenharia", "Licenciamento de Software SaaS", "Fornecimento de Bens via SRP").
+3. ITENS E LOTES ("itensEdital"): Liste TODOS os itens/lotes do edital com numero, descricao técnica fiel, quantidade (número), unidade EXATA (ex.: KM, Diária, Mês, Hora, Posto, Unid, Par, Kg) e valorEstimado (valor unitário máximo em R$).
+4. VALORES: Em "viabilidadeFinanceira.valorEstimado", informe o valor global total estimado da licitação (ou informe explicitamente se for Orçamento Sigiloso).
+5. CITAÇÃO DE CLÁUSULAS: Sempre que possível, cite a cláusula/item de origem no campo "referencia" ou entre parênteses.
+6. DADOS OFICIAIS COMPLETOS ("dossieExecutivo.dadosOficiais"): Extraia todos os parâmetros oficiais existentes (Órgão/Plataforma, Modalidade/Critério/Modo de Disputa, Cronograma, Valor Global, Vigência/Prorrogação, Reajuste/Índice, Prazo e Local, Pagamento/Medição, Garantia, Consórcio/Subcontratação, SRP/Adesão).
+7. ANÁLISE ADAPTATIVA INICIAL ("dossieExecutivo.secoesPersonalizadas"): Crie seções dinâmicas que capturem as regras ESPECÍFICAS deste objeto (ex.: para locação de veículos: preço por km rodado, franquia mensal, km excedente, combustível, motorista, seguro, manutenção, substituição; para serviços contínuos: postos, CCT, IMR/glosas; para obras: BDI, SINAPI, medição; para TI: SLA, uptime, PoC; para fornecimento: validade mínima, registros/laudos, pedido mínimo).
+8. DOCUMENTOS EXIGIDOS ("documentosExigidos"): Liste TODOS os documentos, certidões, declarações, registros e atestados exigidos para habilitação.
 ${focusStr}
 ESTRUTURA JSON OBRIGATÓRIA:
 {
@@ -1664,34 +1816,157 @@ ESTRUTURA JSON OBRIGATÓRIA:
     "kicker": "INTELIGÊNCIA LICITATÓRIA • LEI Nº 14.133/2021",
     "titulo": "Dossiê Executivo: ...",
     "subtituloOrgao": "Órgão: ... • Processo: ... • Objeto: ...",
+    "naturezaObjeto": "...",
     "sinteseTitulo": "SÍNTESE ESTRATÉGICA DA OPORTUNIDADE",
     "sinteseTexto": "...",
-    "secao1Titulo": "1. Dados Oficiais, Valores, Prazo e Local de Entrega",
+    "secao1Titulo": "1. Dados Oficiais, Governança Contratual, Valores e Prazos",
     "colunaRegraTitulo": "Regra Oficial do Edital e Termo de Referência",
     "dadosOficiais": [
-      { "parametro": "Órgão e Plataforma", "regra": "..." },
-      { "parametro": "Sessão e Disputa", "regra": "..." },
-      { "parametro": "Valor Global Estimado", "regra": "..." },
-      { "parametro": "Prazo e Local de Entrega", "regra": "..." },
-      { "parametro": "Condições de Pagamento", "regra": "..." }
+      { "parametro": "Órgão Demandante e Plataforma", "regra": "...", "referencia": "Preâmbulo" }
     ],
     "secao2Titulo": "2. Planilha de Itens, Quantitativos e Valores Máximos",
     "especificacaoComum": "...",
-    "secao3Titulo": "3. Pontos de Atenção e Riscos Críticos do Edital",
+    "secoesPersonalizadas": [
+      {
+        "id": "sec-modelo-operacional",
+        "titulo": "Título específico adaptado ao edital",
+        "subtitulo": "Contexto resumido",
+        "tipo": "tabela_parametros",
+        "referenciaClausulas": "Itens X a Y do TR",
+        "itens": [
+          { "rotulo": "Parâmetro específico", "valor": "Valor/Regra completa com **destaques**", "referencia": "Item X.Y" }
+        ]
+      }
+    ],
+    "secao3Titulo": "Pontos de Atenção (\"Pegadinhas\") e Riscos Críticos do Edital",
     "pontosAtencao": [
-      { "prefixo": "PONTO DE ATENÇÃO 1", "titulo": "...", "descricao": "..." }
+      { "prefixo": "PONTO DE ATENÇÃO 1", "titulo": "...", "descricao": "...", "referencia": "Item X.Y" }
     ],
-    "secao4Titulo": "4. Checklist Rápido de Habilitação e Proposta",
+    "secao4Titulo": "Checklist Completo de Habilitação e Proposta",
     "checklistCategorizado": [
-      { "categoria": "Proposta Comercial", "descricao": "..." },
-      { "categoria": "Habilitação Jurídica, Fiscal e Trabalhista", "descricao": "..." },
-      { "categoria": "Qualificação Econômico-Financeira e Técnica", "descricao": "..." }
+      { "categoria": "Proposta Comercial e Planilhas", "descricao": "...", "referencia": "Item X" },
+      { "categoria": "Habilitação Jurídica, Fiscal e Trabalhista", "descricao": "...", "referencia": "Item Y" },
+      { "categoria": "Qualificação Econômico-Financeira", "descricao": "...", "referencia": "Item Z" },
+      { "categoria": "Qualificação Técnica e Operacional", "descricao": "...", "referencia": "Item W" }
     ],
-    "rodapeTexto": "Dossiê Executivo • Análise Oficial"
+    "rodapeTexto": "Dossiê Executivo • Análise Forense Oficial"
   },
-  "reportMarkdown": "### 🎯 Veredito da Análise\\n..."
+  "reportMarkdown": "### Veredito da Análise\\n..."
 }
 ${textInput ? `\nCONTEÚDO / TEXTO DO EDITAL:\n${textInput}` : ""}`;
+}
+
+function buildDossieForensicAuditPromptEdge(textInput: string, baseAnalysis: any, selectedItems?: any[]): string {
+  const ic = baseAnalysis?.identificacaoCertame || {};
+  const natureza = baseAnalysis?.dossieExecutivo?.naturezaObjeto || baseAnalysis?.descricaoProduto || "Contratação Pública";
+  const itensCount = Array.isArray(baseAnalysis?.itensEdital) ? baseAnalysis.itensEdital.length : 0;
+  const amostraItens = (Array.isArray(baseAnalysis?.itensEdital) ? baseAnalysis.itensEdital : [])
+    .slice(0, 8)
+    .map((it: any) => `- Item ${it.numero}: ${String(it.descricao || "").slice(0, 140)} (${it.quantidade} ${it.unidade || "un"} | Unit: ${it.valorEstimado || "—"})`)
+    .join("\n");
+  const focusStr =
+    Array.isArray(selectedItems) && selectedItems.length > 0
+      ? `\nITENS EM FOCO PRIORITÁRIO:\n${selectedItems
+          .map((it) => `- Item ${it.numero}: ${it.descricao} (${it.quantidade} ${it.unidade || ""})`)
+          .join("\n")}\n`
+      : "";
+
+  return `Você é um Auditor Forense Sênior de Licitações Públicas (Lei nº 14.133/2021) especialista em orçamentação, gestão de contratos e identificação de custos ocultos.
+
+CONTEXTO JÁ EXTRAÍDO NA ETAPA 1 (NÃO repita a planilha de itens):
+- Órgão: ${ic.orgaoComprador || "Não informado"}
+- Certame: ${ic.modalidade || ""} ${ic.identificacaoNumerica || ""}
+- Objeto / Natureza Preliminar: ${natureza}
+- Valor Global Estimado: ${baseAnalysis?.viabilidadeFinanceira?.valorEstimado || "Não informado"}
+- Total de Itens Mapeados: ${itensCount}
+${amostraItens ? `- Amostra de Itens:\n${amostraItens}` : ""}
+${focusStr}
+MISSÃO EXCLUSIVA (AUDITORIA FORENSE ADAPTATIVA):
+Leia em profundidade TODO o Edital, Termo de Referência (TR), ETP e Minuta de Contrato e extraia todas as regras financeiras, métricas de remuneração/medição, custos acessórios, SLAs, IMR/glosas, obrigações da Contratada, reajuste, vigência e penalidades específicas DESTE objeto (ex.: em locação de veículos, traga preço por km rodado, franquia mensal, km excedente, combustível, motorista, seguro, manutenção, idade máxima e prazo de substituição; em serviços contínuos, postos, escalas, CCT, insumos, IMR/glosas; em obras, SINAPI/BDI/medição; em TI, licenciamento/SLA/uptime/PoC; em fornecimento, validade mínima/registros/pedido mínimo; ou qualquer métrica específica de outro serviço).
+Se uma regra crítica estiver OMISSA ou AMBÍGUA, NÃO invente — registre em "pontosAtencaoForenses" recomendando Pedido de Esclarecimento. Cite sempre a cláusula/item exato em "referencia".
+Crie de 2 a 6 seções em "secoesPersonalizadas" escolhendo entre "tabela_parametros", "tabela_comparativa" e "lista_regras".
+Retorne EXCLUSIVAMENTE JSON válido:
+{
+  "naturezaObjeto": "...",
+  "sinteseTextoAprofundada": "...",
+  "dadosOficiaisExtras": [{ "parametro": "...", "regra": "...", "referencia": "..." }],
+  "secoesPersonalizadas": [
+    { "id": "sec-1", "titulo": "...", "subtitulo": "...", "tipo": "tabela_parametros", "referenciaClausulas": "...", "itens": [{ "rotulo": "...", "valor": "...", "referencia": "..." }] },
+    { "id": "sec-2", "titulo": "...", "subtitulo": "...", "tipo": "tabela_comparativa", "referenciaClausulas": "...", "colunas": ["..."], "linhas": [["..."]] },
+    { "id": "sec-3", "titulo": "...", "subtitulo": "...", "tipo": "lista_regras", "referenciaClausulas": "...", "topicos": [{ "titulo": "...", "detalhe": "...", "referencia": "..." }] }
+  ],
+  "pontosAtencaoForenses": [{ "prefixo": "PONTO DE ATENÇÃO 1", "titulo": "...", "descricao": "...", "referencia": "..." }],
+  "checklistForense": [{ "categoria": "...", "descricao": "...", "referencia": "..." }]
+}
+${textInput ? `\nCONTEÚDO / TEXTO DO EDITAL E ANEXOS:\n${textInput}` : ""}`;
+}
+
+function mergeForensicAuditEdge(baseAnalysis: any, forensicRaw: any): any {
+  if (!baseAnalysis || typeof baseAnalysis !== "object" || !forensicRaw || typeof forensicRaw !== "object") return baseAnalysis;
+  const merged = { ...baseAnalysis };
+  const dossieBase = merged.dossieExecutivo && typeof merged.dossieExecutivo === "object" ? { ...merged.dossieExecutivo } : {};
+
+  const nat = textoLimpoEdge(forensicRaw.naturezaObjeto);
+  if (nat && !ehPlaceholderGenericoEdge(nat)) dossieBase.naturezaObjeto = nat;
+
+  const sint = textoLimpoEdge(forensicRaw.sinteseTextoAprofundada || forensicRaw.sinteseTexto);
+  if (sint && sint.length >= 80 && !ehPlaceholderGenericoEdge(sint)) dossieBase.sinteseTexto = sint;
+
+  const s2 = normalizeSecoesPersonalizadasEdge(forensicRaw.secoesPersonalizadas);
+  const s1 = normalizeSecoesPersonalizadasEdge(dossieBase.secoesPersonalizadas);
+  if (s2.length > 0) {
+    const titulos2 = new Set(s2.map((s) => s.titulo.toLowerCase().slice(0, 45)));
+    dossieBase.secoesPersonalizadas = [...s2, ...s1.filter((s) => !titulos2.has(s.titulo.toLowerCase().slice(0, 45)))];
+  } else if (s1.length > 0) {
+    dossieBase.secoesPersonalizadas = s1;
+  }
+
+  const dadosAtuais: any[] = Array.isArray(dossieBase.dadosOficiais) ? [...dossieBase.dadosOficiais] : [];
+  const chavesDados = new Set(dadosAtuais.map((d) => String(d.parametro || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").slice(0, 26)));
+  for (const item of Array.isArray(forensicRaw.dadosOficiaisExtras) ? forensicRaw.dadosOficiaisExtras : []) {
+    const parametro = textoLimpoEdge(item?.parametro);
+    const regra = textoLimpoEdge(item?.regra);
+    const referencia = textoLimpoEdge(item?.referencia || item?.clausula) || undefined;
+    if (!parametro || !regra || ehPlaceholderGenericoEdge(regra)) continue;
+    const ch = parametro.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").slice(0, 26);
+    if (!chavesDados.has(ch)) {
+      chavesDados.add(ch);
+      dadosAtuais.push({ parametro, regra, ...(referencia ? { referencia } : {}) });
+    }
+  }
+  if (dadosAtuais.length > 0) dossieBase.dadosOficiais = dadosAtuais;
+
+  const pontosAtuais: any[] = Array.isArray(dossieBase.pontosAtencao) ? [...dossieBase.pontosAtencao] : [];
+  const normPonto = (t: string, d: string) => `${t} ${d}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "").slice(0, 40);
+  const chavesPontos = new Set(pontosAtuais.map((p) => normPonto(p.titulo || "", p.descricao || "")));
+  const novosPontos: any[] = [];
+  for (const pf of Array.isArray(forensicRaw.pontosAtencaoForenses) ? forensicRaw.pontosAtencaoForenses : []) {
+    const titulo = textoLimpoEdge(pf?.titulo);
+    const descricao = textoLimpoEdge(pf?.descricao);
+    const referencia = textoLimpoEdge(pf?.referencia || pf?.clausula) || undefined;
+    if (!titulo || !descricao || ehPlaceholderGenericoEdge(descricao)) continue;
+    const ch = normPonto(titulo, descricao);
+    if (!chavesPontos.has(ch)) {
+      chavesPontos.add(ch);
+      novosPontos.push({ prefixo: textoLimpoEdge(pf?.prefixo) || "PONTO DE ATENÇÃO", titulo, descricao, ...(referencia ? { referencia } : {}) });
+    }
+  }
+  const pontosComb = [...novosPontos, ...pontosAtuais].slice(0, 12).map((p, idx) => ({ ...p, prefixo: `PONTO DE ATENÇÃO ${idx + 1}` }));
+  if (pontosComb.length > 0) dossieBase.pontosAtencao = pontosComb;
+
+  const chkForense = (Array.isArray(forensicRaw.checklistForense) ? forensicRaw.checklistForense : [])
+    .filter((c: any) => c && typeof c === "object")
+    .map((c: any) => ({
+      categoria: textoLimpoEdge(c.categoria),
+      descricao: textoLimpoEdge(c.descricao),
+      referencia: textoLimpoEdge(c.referencia || c.clausula) || undefined,
+    }))
+    .filter((c: any) => Boolean(c.categoria) && Boolean(c.descricao) && !ehPlaceholderGenericoEdge(c.descricao));
+  if (chkForense.length >= 2) dossieBase.checklistCategorizado = chkForense;
+
+  dossieBase.auditoriaAprofundada = true;
+  merged.dossieExecutivo = dossieBase;
+  return merged;
 }
 
 async function forwardToSupabaseEdge(req: express.Request, res: express.Response) {
@@ -2301,7 +2576,28 @@ app.post("/api/analyze-edital", async (req, res) => {
     });
 
     const parsed = cleanAndParseJsonServer(rawJson);
-    const normalized = normalizeEditalAnalysisObject(parsed, rawTextInput);
+    let normalized = normalizeEditalAnalysisObject(parsed, rawTextInput);
+
+    try {
+      const forensicParts: any[] = preparedFiles.map((p) => p.part);
+      forensicParts.push({
+        text: buildDossieForensicAuditPromptEdge(safeTextInput, normalized, selectedItems),
+      });
+      const rawForensicJson = await runServerLLMCall({
+        aiConfig: serverAi,
+        contents: forensicParts,
+        jsonMode: true,
+        preparedAttachments: preparedFiles,
+      });
+      const parsedForensic = cleanAndParseJsonServer(rawForensicJson);
+      normalized = mergeForensicAuditEdge(normalized, parsedForensic);
+    } catch (forensicErr: any) {
+      console.warn("[api/analyze-edital] Passada 2 falhou, mantendo Passada 1:", forensicErr?.message || forensicErr);
+      if (normalized.dossieExecutivo && typeof normalized.dossieExecutivo === "object") {
+        normalized.dossieExecutivo.auditoriaAprofundada = false;
+      }
+    }
+
     if (pacoteServidorPncp?.detalhe) {
       const ident = normalized.identificacaoCertame || (normalized.identificacaoCertame = {});
       const atual = String(ident.dataHoraSessao || "");
@@ -2335,6 +2631,159 @@ app.post("/api/analyze-edital", async (req, res) => {
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || "Erro ao analisar o edital na IA." });
   }
+});
+
+app.post("/api/deepen-dossie", async (req, res) => {
+  const serverAi = await resolveServerAiConfig(req.body?.aiConfig, req.headers.authorization);
+  if (!serverAi) {
+    return res.status(400).json({
+      error: "Chave de API não configurada. Insira sua chave em 'IA & Modelos' e clique em 'Salvar Configurações'.",
+    });
+  }
+  try {
+    const { analysis, textInput, attachments, attachedFiles, files, selectedItems, numeroControlePNCP } = req.body || {};
+    if (!analysis || typeof analysis !== "object") {
+      return res.status(400).json({ error: "Análise base do dossiê não enviada." });
+    }
+    const allFiles: any[] = [
+      ...(Array.isArray(attachments) ? attachments : []),
+      ...(Array.isArray(attachedFiles) ? attachedFiles : []),
+      ...(Array.isArray(files) ? files : []),
+    ];
+    let rawTextInput = String(textInput || "");
+    const pncpId = numeroControlePNCP || analysis?.identificacaoCertame?.idContratacaoPNCP || analysis?.idContratacaoPNCP || "";
+    const pncpAlvo = parseNumeroControlePncpServer(`${pncpId}\n${rawTextInput}`);
+    if (pncpAlvo && allFiles.length === 0 && rawTextInput.trim().length < 2500) {
+      const pacote = await buscarPacotePncpNoServidor(pncpAlvo, { baixarArquivos: true }).catch(() => null);
+      if (pacote) {
+        if (pacote.arquivosBaixados.length > 0) allFiles.push(...pacote.arquivosBaixados);
+        if (pacote.textoOficial && !rawTextInput.includes("DADOS OFICIAIS DA CONTRATAÇÃO NO PNCP")) {
+          rawTextInput = [rawTextInput.trim(), pacote.textoOficial].filter(Boolean).join("\n\n");
+        }
+      }
+    }
+    const textInputBudget = allFiles.length > 0 ? Math.min(55_000, Math.floor(DEFAULT_DOCUMENT_CHAR_BUDGET * 0.28)) : DEFAULT_DOCUMENT_CHAR_BUDGET;
+    const safeTextInput = rawTextInput.trim() ? compactTextForTokenBudget(rawTextInput, textInputBudget, "Texto do Edital").text : "";
+    const attachmentsBudget = Math.max(50_000, DEFAULT_DOCUMENT_CHAR_BUDGET - safeTextInput.length);
+    const preparedFiles = await prepareAttachmentParts(allFiles, attachmentsBudget);
+    if (preparedFiles.length === 0 && safeTextInput.trim().length < 150) {
+      return res.status(400).json({
+        error: "Para aprofundar este dossiê, anexe novamente o PDF do edital/TR ou informe o texto completo.",
+      });
+    }
+    const forensicParts: any[] = preparedFiles.map((p) => p.part);
+    forensicParts.push({ text: buildDossieForensicAuditPromptEdge(safeTextInput, analysis, selectedItems) });
+    const rawForensicJson = await runServerLLMCall({
+      aiConfig: serverAi,
+      contents: forensicParts,
+      jsonMode: true,
+      preparedAttachments: preparedFiles,
+    });
+    const parsedForensic = cleanAndParseJsonServer(rawForensicJson);
+    const enriched = mergeForensicAuditEdge(analysis, parsedForensic);
+    return res.json({ analysis: enriched });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Erro ao aprofundar o dossiê forense na IA." });
+  }
+});
+
+// ─── Portão temporário de acesso (Piloto Automático IA em produção) ─────────
+const AUTOPILOT_GATE_SALT = "aip-autopilot-temp-gate-v1";
+const AUTOPILOT_GATE_DEFAULT_HASH = "7f5c732ec2e90f3a96ee1cdb7d024f2dde2f9d6dbd597e6cd8dbc5857e3c4af0";
+const AUTOPILOT_GATE_MAX_ATTEMPTS = 8;
+const AUTOPILOT_GATE_WINDOW_MS = 5 * 60_000;
+const AUTOPILOT_GATE_SESSION_TTL_MS = 12 * 60 * 60_000;
+
+const autopilotGateFailedAttempts = new Map<string, { count: number; resetAt: number }>();
+const autopilotGateSessions = new Map<string, number>();
+
+function obterIpRequisicaoAutopilot(req: express.Request): string {
+  const xff = req.headers["x-forwarded-for"];
+  const raw = Array.isArray(xff) ? xff[0] : typeof xff === "string" ? xff.split(",")[0] : "";
+  return (raw || req.socket?.remoteAddress || "local").trim();
+}
+
+function limparSessoesETentativasAutopilotExpiradas(agora: number): void {
+  if (autopilotGateFailedAttempts.size > 200) {
+    for (const [ip, info] of autopilotGateFailedAttempts.entries()) {
+      if (info.resetAt <= agora) autopilotGateFailedAttempts.delete(ip);
+    }
+  }
+  if (autopilotGateSessions.size > 200) {
+    for (const [tok, exp] of autopilotGateSessions.entries()) {
+      if (exp <= agora) autopilotGateSessions.delete(tok);
+    }
+  }
+}
+
+function verificarSenhaAutopilotServidor(candidata: string): boolean {
+  const limpa = String(candidata || "").trim();
+  if (!limpa || limpa.length > 64) return false;
+
+  const overrideEnv = String(process.env.AUTOPILOT_ACCESS_PASSCODE || "").trim();
+  if (overrideEnv) {
+    const a = createHash("sha256").update(limpa, "utf-8").digest();
+    const b = createHash("sha256").update(overrideEnv, "utf-8").digest();
+    return timingSafeEqual(a, b);
+  }
+
+  const derivado = scryptSync(limpa, AUTOPILOT_GATE_SALT, 32);
+  const esperado = Buffer.from(AUTOPILOT_GATE_DEFAULT_HASH, "hex");
+  return derivado.length === esperado.length && timingSafeEqual(derivado, esperado);
+}
+
+app.post("/api/autopilot/access/verify", (req, res) => {
+  const agora = Date.now();
+  limparSessoesETentativasAutopilotExpiradas(agora);
+  const ip = obterIpRequisicaoAutopilot(req);
+  const registro = autopilotGateFailedAttempts.get(ip);
+
+  if (registro && registro.resetAt > agora && registro.count >= AUTOPILOT_GATE_MAX_ATTEMPTS) {
+    const segundosRestantes = Math.max(1, Math.ceil((registro.resetAt - agora) / 1000));
+    return res.status(429).json({
+      ok: false,
+      error: `Muitas tentativas incorretas. Aguarde ${Math.ceil(segundosRestantes / 60)} min e tente novamente.`,
+      retryAfterSeconds: segundosRestantes,
+    });
+  }
+
+  const senha = typeof req.body?.senha === "string" ? req.body.senha : "";
+  if (!senha.trim()) {
+    return res.status(400).json({ ok: false, error: "Informe a senha de acesso." });
+  }
+
+  if (!verificarSenhaAutopilotServidor(senha)) {
+    const proximoCount = registro && registro.resetAt > agora ? registro.count + 1 : 1;
+    const proximoResetAt = registro && registro.resetAt > agora ? registro.resetAt : agora + AUTOPILOT_GATE_WINDOW_MS;
+    autopilotGateFailedAttempts.set(ip, { count: proximoCount, resetAt: proximoResetAt });
+
+    if (proximoCount >= AUTOPILOT_GATE_MAX_ATTEMPTS) {
+      const segundosRestantes = Math.max(1, Math.ceil((proximoResetAt - agora) / 1000));
+      return res.status(429).json({
+        ok: false,
+        error: `Muitas tentativas incorretas. Aguarde ${Math.ceil(segundosRestantes / 60)} min e tente novamente.`,
+        retryAfterSeconds: segundosRestantes,
+      });
+    }
+
+    return res.status(401).json({ ok: false, error: "Senha incorreta. Tente novamente." });
+  }
+
+  autopilotGateFailedAttempts.delete(ip);
+  const token = randomBytes(32).toString("hex");
+  autopilotGateSessions.set(token, agora + AUTOPILOT_GATE_SESSION_TTL_MS);
+  return res.json({ ok: true, token });
+});
+
+app.post("/api/autopilot/access/logout", (req, res) => {
+  const auth = String(req.headers.authorization || "");
+  const headerToken = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const bodyToken = typeof req.body?.token === "string" ? req.body.token.trim() : "";
+  const token = headerToken || bodyToken;
+  if (token) {
+    autopilotGateSessions.delete(token);
+  }
+  return res.json({ ok: true });
 });
 
 app.all("/api/*splat", (req, res) => {

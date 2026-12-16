@@ -84,6 +84,7 @@ import { useEditalHistory, addEditalToHistory } from "../utils/editalHistory";
 interface CreateDocTabProps {
   companyData: CompanyData;
   activeEdital: EditalAnalysis | null;
+  onSelectEdital?: (edital: EditalAnalysis) => void;
   onOpenDocPreview?: (title: string, markdownText: string, type: "proposal" | "declaration") => void;
   initialTemplateId?: string;
 }
@@ -370,20 +371,23 @@ CPF: {CPF} | CNPJ: {CNPJ}`
     id: "atested_capacidade",
     title: "Minuta de Atestado de Capacidade Técnica",
     category: "procuracoes_atestados",
-    description: "Minuta estruturada de Atestado de Capacidade Técnica comprovando fornecimento/execução regular e satisfatória do objeto contratado.",
+    description: "Minuta estruturada de Atestado de Capacidade Técnica comprovando fornecimento/execução regular e satisfatória do objeto e itens da disputa.",
     badgeText: "Qualificação Técnica",
     defaultMarkdown: `# ATESTADO DE CAPACIDADE TÉCNICA
 
 Atestamos para os devidos fins de direito, sob as penas da Lei, que a empresa **{RazaoSocial}**, inscrita no CNPJ sob o nº **{CNPJ}**, estabelecida em {Endereco}, prestou a **{OrgaoComprador}** serviços/fornecimento na área de **{Objeto}**, cumprindo fielmente com todas as obrigações pactuadas.
 
-Os serviços foram executados e entregues dentro do prazo estabelecido, de forma regular e satisfatória, em conformidade com as especificações exigidas e com o padrão de qualidade técnico demandado, conforme detalhado a seguir:
+Os serviços/fornecimentos foram executados e entregues dentro do prazo estabelecido, de forma regular e satisfatória, em conformidade com as especificações exigidas no certame **{NumeroPregao}** e com o padrão de qualidade técnico demandado, conforme detalhado a seguir:
 
-| CONTRATANTE | {OrgaoComprador} (CNPJ: [CNPJ DO ÓRGÃO CONTRATANTE]) |
+| CONTRATANTE / ÓRGÃO | {OrgaoComprador} (CNPJ: {CNPJOrgao}) |
 | :--- | :--- |
-| **CONTRATADO** | **{RazaoSocial}** (CNPJ: {CNPJ}) |
-| **OBJETO DO SERVIÇO** | **{Objeto}** |
-| **FUNDAMENTO LEGAL** | Lei Federal nº 14.133/2021 — Processo / Ref.: {NumeroPregao} |
-| **NOTA DE EMPENHO** | [NÚMERO DA NOTA DE EMPENHO / CONTRATO] |
+| **CONTRATADA** | **{RazaoSocial}** (CNPJ: {CNPJ}) |
+| **REPRESENTANTE LEGAL** | **{RepresentanteLegal}** (CPF: {CPF}) |
+| **PROCESSO / CERTAME** | **{NumeroPregao}** — Lei Federal nº 14.133/2021 |
+| **OBJETO EXECUTADO** | **{Objeto}** |
+| **INSTRUMENTO / EMPENHO** | {ReferenciaContratoProcesso} |
+
+{BlocoItensAtestado}
 
 Por ser a expressão da verdade e em virtude do fiel cumprimento do contrato, expedimos o presente atestado de capacidade técnica para que produza os seus devidos efeitos legais junto a processos licitatórios futuros.
 
@@ -567,12 +571,250 @@ function parseBodyAndSignature(
   };
 }
 
+function isEditalPlaceholderValue(val?: string | null): boolean {
+  if (!val || typeof val !== "string") return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  return /^(n[ãa]o\s+(identificad|especificad|informad|localizad|consta)|sem\s+informa|indefinid|\[.+\]$|-+$|n\/a$)/i.test(
+    trimmed
+  );
+}
+
+function resolveEffectiveCompanyData(propCompany: CompanyData): CompanyData {
+  let savedLocal: Partial<CompanyData> = {};
+  try {
+    const raw = localStorage.getItem("aip_company_data");
+    if (raw) {
+      savedLocal = JSON.parse(raw);
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    razonSocial: propCompany?.razonSocial?.trim() || savedLocal?.razonSocial?.trim() || "",
+    cnpj: propCompany?.cnpj?.trim() || savedLocal?.cnpj?.trim() || "",
+    address: propCompany?.address?.trim() || savedLocal?.address?.trim() || "",
+    phone: propCompany?.phone?.trim() || savedLocal?.phone?.trim() || "",
+    email: propCompany?.email?.trim() || savedLocal?.email?.trim() || "",
+    representativeName: propCompany?.representativeName?.trim() || savedLocal?.representativeName?.trim() || "",
+    representativeCpf: propCompany?.representativeCpf?.trim() || savedLocal?.representativeCpf?.trim() || "",
+    bankDetails: propCompany?.bankDetails?.trim() || savedLocal?.bankDetails?.trim() || ""
+  };
+}
+
+function extractResolvedEditalFields(targetEdital: EditalAnalysis | null) {
+  if (!targetEdital) {
+    return {
+      orgao: "[NOME DO ÓRGÃO]",
+      cnpjOrgao: "[CNPJ DO ÓRGÃO CONTRATANTE]",
+      pregao: "[NÚMERO DO EDITAL / PROCESSO]",
+      objeto: "[OBJETO DA LICITAÇÃO]",
+      prazo: "[PRAZO DE ENTREGA CONFORME EDITAL]",
+      pagamento: "Em até 30 (trinta) dias corridos após atesto da Nota Fiscal",
+      valor: "R$ [INSERIR VALOR]",
+      referenciaContratoProcesso: "[NÚMERO DA NOTA DE EMPENHO / CONTRATO]",
+      blocoItensAtestado: ""
+    };
+  }
+
+  const subtituloOrgao = targetEdital.dossieExecutivo?.subtituloOrgao || "";
+  const dadosOficiais = Array.isArray(targetEdital.dossieExecutivo?.dadosOficiais)
+    ? targetEdital.dossieExecutivo!.dadosOficiais
+    : [];
+  const rawTextSource = `${targetEdital.rawText || ""}\n${targetEdital.reportMarkdown || ""}`;
+
+  // 1. Órgão Comprador
+  let orgao = !isEditalPlaceholderValue(targetEdital.identificacaoCertame?.orgaoComprador)
+    ? targetEdital.identificacaoCertame!.orgaoComprador.trim()
+    : "";
+  if (!orgao && subtituloOrgao) {
+    const m = subtituloOrgao.match(/(?:Órgão|Orgao|Entidade|Comprador):\s*([^|•\n]+)/i);
+    if (m?.[1] && !isEditalPlaceholderValue(m[1])) {
+      orgao = m[1].trim();
+    }
+  }
+  if (!orgao && dadosOficiais.length > 0) {
+    const found = dadosOficiais.find((d) => /órgão|orgao|entidade|comprador|contratante|uasg/i.test(d.parametro));
+    if (found?.regra && !isEditalPlaceholderValue(found.regra)) {
+      orgao = found.regra.trim();
+    }
+  }
+  if (!orgao && rawTextSource) {
+    const m = rawTextSource.match(
+      /((?:PREFEITURA|SECRETARIA|MINIST[ÉE]RIO|FUNDO|C[ÂA]MARA|TRIBUNAL|AUTARQUIA|UNIVERSIDADE|INSTITUTO|HOSPITAL|CONSELHO|COMPANHIA)\s+[^\n|,;]{3,90})/i
+    );
+    if (m?.[1] && !isEditalPlaceholderValue(m[1])) {
+      orgao = m[1].trim();
+    }
+  }
+  if (!orgao) {
+    orgao = "[NOME DO ÓRGÃO]";
+  }
+
+  // 2. CNPJ do Órgão
+  let cnpjOrgao = !isEditalPlaceholderValue(targetEdital.identificacaoCertame?.cnpjOrgao)
+    ? targetEdital.identificacaoCertame!.cnpjOrgao!.trim()
+    : "";
+  const pncpId =
+    targetEdital.idContratacaoPNCP || targetEdital.identificacaoCertame?.idContratacaoPNCP || "";
+  if (!cnpjOrgao && pncpId) {
+    const mPncp = pncpId.match(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})-/);
+    if (mPncp) {
+      cnpjOrgao = `${mPncp[1]}.${mPncp[2]}.${mPncp[3]}/${mPncp[4]}-${mPncp[5]}`;
+    }
+  }
+  if (!cnpjOrgao && dadosOficiais.length > 0) {
+    const foundCnpj = dadosOficiais.find((d) => /cnpj/i.test(d.parametro) || /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(d.regra));
+    const mCnpj = foundCnpj?.regra.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})\b/);
+    if (mCnpj?.[1]) {
+      cnpjOrgao = mCnpj[1];
+    }
+  }
+  if (!cnpjOrgao && rawTextSource) {
+    const mCnpj = rawTextSource.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})\b/);
+    if (mCnpj?.[1]) {
+      cnpjOrgao = mCnpj[1];
+    }
+  }
+  if (!cnpjOrgao) {
+    cnpjOrgao = "Conforme Cadastro Oficial do Órgão / PNCP";
+  }
+
+  // 3. Modalidade e Número do Edital / Processo
+  const mod = !isEditalPlaceholderValue(targetEdital.identificacaoCertame?.modalidade)
+    ? targetEdital.identificacaoCertame!.modalidade.trim()
+    : "";
+  let rawNum = !isEditalPlaceholderValue(targetEdital.identificacaoCertame?.identificacaoNumerica)
+    ? targetEdital.identificacaoCertame!.identificacaoNumerica.trim()
+    : "";
+  const legacyNumeroEdital = (targetEdital.identificacaoCertame as any)?.numeroEdital;
+  if (!rawNum && !isEditalPlaceholderValue(legacyNumeroEdital)) {
+    rawNum = String(legacyNumeroEdital).trim();
+  }
+  if (!rawNum && subtituloOrgao) {
+    const m = subtituloOrgao.match(/(?:Processo|Edital|Pregão|Dispensa|Certame|Licitação):\s*([^|•\n]+)/i);
+    if (m?.[1] && !isEditalPlaceholderValue(m[1])) {
+      rawNum = m[1].trim();
+    }
+  }
+  if (!rawNum && dadosOficiais.length > 0) {
+    const found = dadosOficiais.find((d) => /edital|pregão|processo|certame|modalidade|dispensa/i.test(d.parametro));
+    if (found?.regra && !isEditalPlaceholderValue(found.regra)) {
+      rawNum = found.regra.trim();
+    }
+  }
+  if (!rawNum && rawTextSource) {
+    const m = rawTextSource.match(
+      /((?:Pregão\s+Eletrônico|Dispensa\s+Eletrônica|Concorrência|Edital|Processo\s+Administrativo)\s*(?:n[º°o.]*)?\s*\d+[\d./-]*)/i
+    );
+    if (m?.[1]) {
+      rawNum = m[1].trim();
+    }
+  }
+
+  const pregao = rawNum
+    ? mod && !rawNum.toLowerCase().includes(mod.split(" ")[0].toLowerCase())
+      ? `${mod} — ${rawNum}`
+      : rawNum
+    : mod || "[NÚMERO DO EDITAL / PROCESSO]";
+
+  // 4. Objeto da Licitação
+  const itensValidos = Array.isArray(targetEdital.itensEdital)
+    ? targetEdital.itensEdital.filter((it) => it && !isEditalPlaceholderValue(it.descricao))
+    : [];
+
+  let objeto = !isEditalPlaceholderValue(targetEdital.descricaoProduto)
+    ? targetEdital.descricaoProduto.trim()
+    : "";
+  if (!objeto && subtituloOrgao) {
+    const m = subtituloOrgao.match(/Objeto:\s*([^|\n]+)/i);
+    if (m?.[1] && !isEditalPlaceholderValue(m[1])) {
+      objeto = m[1].trim();
+    }
+  }
+  if (!objeto && itensValidos.length > 0) {
+    const descList = itensValidos
+      .slice(0, 4)
+      .map((it) => {
+        const d = it.descricao.trim();
+        const q = Number(it.quantidade) > 0 ? ` (${it.quantidade} ${it.unidade || "un."})` : "";
+        return `${d}${q}`;
+      });
+    objeto = descList.join("; ");
+  }
+  if (!objeto && !isEditalPlaceholderValue(targetEdital.dossieExecutivo?.sinteseTexto)) {
+    objeto = targetEdital.dossieExecutivo!.sinteseTexto.trim().slice(0, 260);
+  }
+  if (!objeto && rawTextSource) {
+    const m = rawTextSource.match(/Objeto\s*:\s*([^\n]{5,240})/i);
+    if (m?.[1] && !isEditalPlaceholderValue(m[1])) {
+      objeto = m[1].trim();
+    }
+  }
+  if (!objeto) {
+    objeto = "[OBJETO DA LICITAÇÃO]";
+  }
+
+  // 5. Prazo, Pagamento e Valor
+  const prazo =
+    (!isEditalPlaceholderValue(targetEdital.prazoEntrega) && targetEdital.prazoEntrega.trim()) ||
+    (!isEditalPlaceholderValue(targetEdital.logisticaCronograma?.prazoEntregaReal) &&
+      targetEdital.logisticaCronograma!.prazoEntregaReal.trim()) ||
+    "Conforme estipulado no Termo de Referência do Edital";
+
+  const pagamento =
+    (!isEditalPlaceholderValue(targetEdital.prazoPagamento) && targetEdital.prazoPagamento.trim()) ||
+    (!isEditalPlaceholderValue(targetEdital.viabilidadeFinanceira?.prazoPagamento) &&
+      targetEdital.viabilidadeFinanceira!.prazoPagamento.trim()) ||
+    "Em até 30 (trinta) dias corridos após entrega e atesto da Nota Fiscal";
+
+  const valor =
+    (!isEditalPlaceholderValue(targetEdital.viabilidadeFinanceira?.valorEstimado) &&
+      targetEdital.viabilidadeFinanceira!.valorEstimado.trim()) ||
+    "R$ [INSERIR VALOR]";
+
+  const referenciaContratoProcesso =
+    pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+      ? `Contrato / Nota de Empenho vinculada ao certame ${pregao}`
+      : "[NÚMERO DA NOTA DE EMPENHO / CONTRATO]";
+
+  // 6. Bloco de Itens Executados para o Atestado de Capacidade Técnica
+  let blocoItensAtestado = "";
+  if (itensValidos.length > 0) {
+    const rows = itensValidos.slice(0, 8).map((it, idx) => {
+      const numStr = String(it.numero ?? idx + 1).padStart(2, "0");
+      const descStr = it.descricao.replace(/\|/g, "/").replace(/\s+/g, " ").trim();
+      const qtdStr = Number(it.quantidade) > 0 ? String(it.quantidade) : "01";
+      const unidStr = (it.unidade || "Unid.").replace(/\|/g, "/").trim();
+      return `| **${numStr}** | ${descStr} | ${qtdStr} | ${unidStr} |`;
+    });
+    blocoItensAtestado = `### RELAÇÃO DE ITENS E QUANTITATIVOS EXECUTADOS\n\n| Item | Descrição / Especificação Técnica do Objeto | Qtd. | Unid. |\n| :---: | :--- | :---: | :---: |\n${rows.join("\n")}`;
+  } else if (objeto !== "[OBJETO DA LICITAÇÃO]") {
+    blocoItensAtestado = `### RELAÇÃO DE ITENS E QUANTITATIVOS EXECUTADOS\n\n| Item | Descrição / Especificação Técnica do Objeto | Qtd. | Unid. |\n| :---: | :--- | :---: | :---: |\n| **01** | ${objeto.replace(/\|/g, "/")} | Integral | Conforme Edital |`;
+  }
+
+  return {
+    orgao,
+    cnpjOrgao,
+    pregao,
+    objeto,
+    prazo,
+    pagamento,
+    valor,
+    referenciaContratoProcesso,
+    blocoItensAtestado
+  };
+}
+
 export default function CreateDocTab({
-  companyData,
+  companyData: propCompanyData,
   activeEdital,
+  onSelectEdital,
   initialTemplateId
 }: CreateDocTabProps) {
   const editalHistory = useEditalHistory();
+  const companyData = resolveEffectiveCompanyData(propCompanyData);
 
   // Custom user-created templates stored in localStorage
   const [customTemplates, setCustomTemplates] = useState<DocumentTemplate[]>(() => {
@@ -602,6 +844,8 @@ export default function CreateDocTab({
   const [editalSourceMode, setEditalSourceMode] = useState<"analyzed" | "new">("analyzed");
   const [newEditalText, setNewEditalText] = useState<string>("");
   const [newEditalFileName, setNewEditalFileName] = useState<string>("");
+  const pinnedEditalRef = useRef<EditalAnalysis | null>(null);
+  const hasManualUserEditsRef = useRef<boolean>(false);
 
   // AI Fill Options
   const [useCompanyContext, setUseCompanyContext] = useState<boolean>(true);
@@ -609,9 +853,9 @@ export default function CreateDocTab({
   // Helper to get active selected edital
   const getCurrentEdital = (): EditalAnalysis | null => {
     if (editalSourceMode === "analyzed") {
-      return analyzedEditais[selectedEditalIndex] || activeEdital || null;
+      return analyzedEditais[selectedEditalIndex] || pinnedEditalRef.current || activeEdital || null;
     }
-    return activeEdital || null;
+    return pinnedEditalRef.current || activeEdital || null;
   };
 
   // Helper to substitute placeholders with real data or anonymized bracketed placeholders
@@ -621,39 +865,40 @@ export default function CreateDocTab({
     useCompanyOverride?: boolean
   ): string => {
     const useCompany = useCompanyOverride !== undefined ? useCompanyOverride : useCompanyContext;
+    const effectiveCompany = resolveEffectiveCompanyData(propCompanyData);
     const today = new Date().toLocaleDateString("pt-BR", {
       day: "2-digit",
       month: "long",
       year: "numeric"
     });
-    const localStr = useCompany ? extractCityFromAddress(companyData.address) : "[CIDADE - UF]";
+    const localStr = useCompany ? extractCityFromAddress(effectiveCompany.address) : "[CIDADE - UF]";
 
     let result = templateText;
 
     // Company Data (with safe anonymized placeholders when empty or disabled)
-    const razao = useCompany && companyData.razonSocial?.trim()
-      ? companyData.razonSocial.trim()
+    const razao = useCompany && effectiveCompany.razonSocial
+      ? effectiveCompany.razonSocial
       : "[RAZÃO SOCIAL DA EMPRESA]";
-    const cnpj = useCompany && companyData.cnpj?.trim()
-      ? companyData.cnpj.trim()
+    const cnpj = useCompany && effectiveCompany.cnpj
+      ? effectiveCompany.cnpj
       : "[CNPJ DA EMPRESA]";
-    const endereco = useCompany && companyData.address?.trim()
-      ? companyData.address.trim()
+    const endereco = useCompany && effectiveCompany.address
+      ? effectiveCompany.address
       : "[ENDEREÇO COMPLETO DA EMPRESA]";
-    const telefone = useCompany && companyData.phone?.trim()
-      ? companyData.phone.trim()
+    const telefone = useCompany && effectiveCompany.phone
+      ? effectiveCompany.phone
       : "[TELEFONE / WHATSAPP DA EMPRESA]";
-    const email = useCompany && companyData.email?.trim()
-      ? companyData.email.trim()
+    const email = useCompany && effectiveCompany.email
+      ? effectiveCompany.email
       : "[E-MAIL DA EMPRESA]";
-    const representante = useCompany && companyData.representativeName?.trim()
-      ? companyData.representativeName.trim()
-      : "[NOME DO REPRESENTANTE LEGAL]";
-    const cpf = useCompany && companyData.representativeCpf?.trim()
-      ? companyData.representativeCpf.trim()
+    const representante = useCompany && effectiveCompany.representativeName
+      ? effectiveCompany.representativeName
+      : effectiveCompany.razonSocial || "[NOME DO REPRESENTANTE LEGAL]";
+    const cpf = useCompany && effectiveCompany.representativeCpf
+      ? effectiveCompany.representativeCpf
       : "[CPF DO REPRESENTANTE]";
-    const dadosBancarios = useCompany && companyData.bankDetails?.trim()
-      ? companyData.bankDetails.trim()
+    const dadosBancarios = useCompany && effectiveCompany.bankDetails
+      ? effectiveCompany.bankDetails
       : "[BANCO | AGÊNCIA | CONTA BANCÁRIA]";
 
     result = result.replace(/{RazaoSocial}/g, razao);
@@ -668,27 +913,22 @@ export default function CreateDocTab({
     result = result.replace(/{Agencia}/g, "[AGÊNCIA]");
     result = result.replace(/{Conta}/g, "[CONTA]");
 
-    // Edital Analysis Data (with anonymized placeholders when no edital is selected)
+    // Edital Analysis Data (with multi-source extraction and anonymized placeholders when no edital is selected)
     const targetEdital = editalOverride !== undefined ? editalOverride : getCurrentEdital();
+    const resolvedEdital = extractResolvedEditalFields(targetEdital);
+
     if (targetEdital) {
-      const orgao = targetEdital.identificacaoCertame?.orgaoComprador?.trim() || "[NOME DO ÓRGÃO]";
-      const mod = targetEdital.identificacaoCertame?.modalidade?.trim() || "";
-      const rawNum = targetEdital.identificacaoCertame?.identificacaoNumerica?.trim() || "";
-      const pregao = rawNum
-        ? mod && !rawNum.toLowerCase().includes(mod.split(" ")[0].toLowerCase())
-          ? `${mod} — ${rawNum}`
-          : rawNum
-        : mod || "[NÚMERO DO EDITAL / PROCESSO]";
-      const objeto = targetEdital.descricaoProduto?.trim() || "[OBJETO DA LICITAÇÃO]";
-      const prazo =
-        targetEdital.prazoEntrega?.trim() ||
-        targetEdital.logisticaCronograma?.prazoEntregaReal?.trim() ||
-        "Conforme estipulado no Termo de Referência do Edital";
-      const pagamento =
-        targetEdital.prazoPagamento?.trim() ||
-        targetEdital.viabilidadeFinanceira?.prazoPagamento?.trim() ||
-        "Em até 30 (trinta) dias corridos após entrega e atesto da Nota Fiscal";
-      const valor = targetEdital.viabilidadeFinanceira?.valorEstimado?.trim() || "R$ [INSERIR VALOR]";
+      const {
+        orgao,
+        cnpjOrgao,
+        pregao,
+        objeto,
+        prazo,
+        pagamento,
+        valor,
+        referenciaContratoProcesso,
+        blocoItensAtestado
+      } = resolvedEdital;
 
       // Se for Proposta Comercial e o edital possuir itens extraídos, preenche automaticamente a tabela de itens
       if (Array.isArray(targetEdital.itensEdital) && targetEdital.itensEdital.length > 0) {
@@ -697,10 +937,15 @@ export default function CreateDocTab({
         if (result.includes(defaultProposalRow)) {
           const itemRows = targetEdital.itensEdital.slice(0, 8).map((it, idx) => {
             const numStr = String(it.numero ?? idx + 1).padStart(2, "0");
-            const descStr = (it.descricao || objeto).replace(/\|/g, "/").replace(/\s+/g, " ").trim();
+            const descStr = (!isEditalPlaceholderValue(it.descricao) ? it.descricao : objeto)
+              .replace(/\|/g, "/")
+              .replace(/\s+/g, " ")
+              .trim();
             const qtdNum = Number(it.quantidade) || 1;
             const unidStr = (it.unidade || "Unid.").replace(/\|/g, "/").trim();
-            const unitStr = (it.valorEstimado || valor).replace(/\|/g, "/").trim();
+            const unitStr = (!isEditalPlaceholderValue(it.valorEstimado) ? it.valorEstimado! : valor)
+              .replace(/\|/g, "/")
+              .trim();
 
             let totalStr = unitStr;
             const numericMatch = unitStr.match(/([0-9.]+,[0-9]{2})/);
@@ -721,18 +966,26 @@ export default function CreateDocTab({
       }
 
       result = result.replace(/{OrgaoComprador}/g, orgao);
+      result = result.replace(/{CNPJOrgao}/g, cnpjOrgao);
+      result = result.replace(/\[CNPJ DO ÓRGÃO CONTRATANTE\]/g, cnpjOrgao);
       result = result.replace(/{NumeroPregao}/g, pregao);
       result = result.replace(/{Objeto}/g, objeto);
       result = result.replace(/{PrazoEntrega}/g, prazo);
       result = result.replace(/{PrazoPagamento}/g, pagamento);
       result = result.replace(/{ValorEstimado}/g, valor);
+      result = result.replace(/{ReferenciaContratoProcesso}/g, referenciaContratoProcesso);
+      result = result.replace(/\[NÚMERO DA NOTA DE EMPENHO \/ CONTRATO\]/g, referenciaContratoProcesso);
+      result = result.replace(/{BlocoItensAtestado}/g, blocoItensAtestado);
     } else {
       result = result.replace(/{OrgaoComprador}/g, "[NOME DO ÓRGÃO]");
+      result = result.replace(/{CNPJOrgao}/g, "[CNPJ DO ÓRGÃO CONTRATANTE]");
       result = result.replace(/{NumeroPregao}/g, "[NÚMERO DO EDITAL / PROCESSO]");
       result = result.replace(/{Objeto}/g, "[OBJETO DA LICITAÇÃO]");
       result = result.replace(/{PrazoEntrega}/g, "[PRAZO DE ENTREGA CONFORME EDITAL]");
       result = result.replace(/{PrazoPagamento}/g, "Em até 30 (trinta) dias corridos após atesto da Nota Fiscal");
       result = result.replace(/{ValorEstimado}/g, "R$ [INSERIR VALOR]");
+      result = result.replace(/{ReferenciaContratoProcesso}/g, "[NÚMERO DA NOTA DE EMPENHO / CONTRATO]");
+      result = result.replace(/\n*\{BlocoItensAtestado\}\n*/g, "\n\n");
     }
 
     result = result.replace(/{Local}/g, localStr);
@@ -832,24 +1085,51 @@ export default function CreateDocTab({
 
     try {
       const list: EditalAnalysis[] = [];
-      if (activeEdital) {
-        list.push(activeEdital);
+      const pushUniqueEdital = (candidate?: EditalAnalysis | null) => {
+        if (!candidate) return;
+        const cFields = extractResolvedEditalFields(candidate);
+        const exists = list.some((existing) => {
+          if (existing === candidate) return true;
+          const eFields = extractResolvedEditalFields(existing);
+          const sameOrgao =
+            eFields.orgao !== "[NOME DO ÓRGÃO]" &&
+            cFields.orgao !== "[NOME DO ÓRGÃO]" &&
+            eFields.orgao === cFields.orgao;
+          const samePregao =
+            eFields.pregao !== "[NÚMERO DO EDITAL / PROCESSO]" &&
+            cFields.pregao !== "[NÚMERO DO EDITAL / PROCESSO]" &&
+            eFields.pregao === cFields.pregao;
+          const sameObjeto =
+            eFields.objeto !== "[OBJETO DA LICITAÇÃO]" &&
+            cFields.objeto !== "[OBJETO DA LICITAÇÃO]" &&
+            eFields.objeto === cFields.objeto;
+          return (sameOrgao && samePregao) || (sameOrgao && sameObjeto && eFields.pregao === cFields.pregao);
+        });
+        if (!exists) {
+          list.push(candidate);
+        }
+      };
+
+      // Prioritize pinned edital (just uploaded or chosen in modal), then activeEdital, then history
+      if (pinnedEditalRef.current) {
+        pushUniqueEdital(pinnedEditalRef.current);
       }
-      editalHistory.forEach(item => {
+      if (activeEdital) {
+        pushUniqueEdital(activeEdital);
+      }
+      editalHistory.forEach((item) => {
         const editalObj = item.analysis;
-        if (editalObj && (editalObj.identificacaoCertame || editalObj.descricaoProduto)) {
-          const exists = list.some(
-            e =>
-              (e.identificacaoCertame?.identificacaoNumerica &&
-                e.identificacaoCertame?.identificacaoNumerica === editalObj.identificacaoCertame?.identificacaoNumerica &&
-                e.identificacaoCertame?.orgaoComprador === editalObj.identificacaoCertame?.orgaoComprador) ||
-              (e.descricaoProduto &&
-                e.descricaoProduto === editalObj.descricaoProduto &&
-                e.identificacaoCertame?.orgaoComprador === editalObj.identificacaoCertame?.orgaoComprador)
-          );
-          if (!exists) list.push(editalObj);
+        if (
+          editalObj &&
+          (editalObj.identificacaoCertame ||
+            editalObj.descricaoProduto ||
+            (Array.isArray(editalObj.itensEdital) && editalObj.itensEdital.length > 0) ||
+            editalObj.dossieExecutivo)
+        ) {
+          pushUniqueEdital(editalObj);
         }
       });
+
       setAnalyzedEditais(list);
       if (list.length > 0) {
         setSelectedEditalIndex(0);
@@ -858,8 +1138,9 @@ export default function CreateDocTab({
         setEditalSourceMode("new");
       }
     } catch {
-      if (activeEdital) {
-        setAnalyzedEditais([activeEdital]);
+      const fallbackEditais = [pinnedEditalRef.current, activeEdital].filter(Boolean) as EditalAnalysis[];
+      if (fallbackEditais.length > 0) {
+        setAnalyzedEditais(fallbackEditais);
         setEditalSourceMode("analyzed");
       } else {
         setEditalSourceMode("new");
@@ -871,21 +1152,54 @@ export default function CreateDocTab({
     };
   }, [activeEdital, editalHistory]);
 
+  // Reactively re-apply template substitutions when companyData or selected edital finishes loading or changes
+  useEffect(() => {
+    const targetEdital = getCurrentEdital();
+    if (!hasManualUserEditsRef.current) {
+      const filled = applyLocalSubstitutions(selectedTemplate.defaultMarkdown, targetEdital, useCompanyContext);
+      setDocumentContent(filled);
+      const resolved = extractResolvedEditalFields(targetEdital);
+      const orgaoShort =
+        targetEdital && resolved.orgao !== "[NOME DO ÓRGÃO]" ? ` — ${resolved.orgao.slice(0, 38)}` : "";
+      const suffix =
+        targetEdital && resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+          ? ` — ${resolved.pregao}${orgaoShort}`
+          : orgaoShort;
+      setDocTitle(`${selectedTemplate.title}${suffix}`);
+    }
+  }, [
+    propCompanyData.razonSocial,
+    propCompanyData.cnpj,
+    propCompanyData.address,
+    propCompanyData.representativeName,
+    propCompanyData.representativeCpf,
+    activeEdital,
+    selectedEditalIndex,
+    analyzedEditais.length
+  ]);
+
   // Select template & emit in 1 click
   const handleSelectTemplate = (template: DocumentTemplate, editalOverride?: EditalAnalysis | null, scrollToPaper?: boolean) => {
+    if (editalOverride) {
+      pinnedEditalRef.current = editalOverride;
+    }
     const targetEdital = editalOverride !== undefined ? editalOverride : getCurrentEdital();
+    hasManualUserEditsRef.current = false;
     setSelectedTemplate(template);
-    const orgaoShort = targetEdital?.identificacaoCertame?.orgaoComprador
-      ? ` — ${targetEdital.identificacaoCertame.orgaoComprador.slice(0, 38)}`
-      : "";
-    const suffix = targetEdital?.identificacaoCertame?.identificacaoNumerica
-      ? ` — ${targetEdital.identificacaoCertame.identificacaoNumerica}${orgaoShort}`
-      : orgaoShort;
+    const resolved = extractResolvedEditalFields(targetEdital);
+    const orgaoShort =
+      targetEdital && resolved.orgao !== "[NOME DO ÓRGÃO]"
+        ? ` — ${resolved.orgao.slice(0, 38)}`
+        : "";
+    const suffix =
+      targetEdital && resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+        ? ` — ${resolved.pregao}${orgaoShort}`
+        : orgaoShort;
     setDocTitle(`${template.title}${suffix}`);
     const filledText = applyLocalSubstitutions(template.defaultMarkdown, targetEdital);
     setDocumentContent(filledText);
 
-    const orgaoLabel = targetEdital?.identificacaoCertame?.orgaoComprador || "órgão licitante";
+    const orgaoLabel = resolved.orgao !== "[NOME DO ÓRGÃO]" ? resolved.orgao : "órgão licitante";
     setEmittedBanner(
       targetEdital
         ? `Documento "${template.title}" gerado com os dados de ${orgaoLabel}, informações do edital e dados da sua empresa!`
@@ -895,7 +1209,9 @@ export default function CreateDocTab({
 
     if (scrollToPaper && a4SectionRef.current) {
       setTimeout(() => {
-        a4SectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (typeof a4SectionRef.current?.scrollIntoView === "function") {
+          a4SectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       }, 90);
     }
   };
@@ -911,6 +1227,8 @@ export default function CreateDocTab({
   // Confirm an existing analyzed Edital from the modal and emit immediately
   const handleConfirmAnalyzedEditalForTemplate = (edital: EditalAnalysis, indexInList: number) => {
     if (!pendingTemplateForModal) return;
+    pinnedEditalRef.current = edital;
+    onSelectEdital?.(edital);
     setEditalSourceMode("analyzed");
     setSelectedEditalIndex(indexInList);
     handleSelectTemplate(pendingTemplateForModal, edital, true);
@@ -1031,21 +1349,30 @@ export default function CreateDocTab({
         camposNaoIdentificados: Array.isArray(data.analysis.camposNaoIdentificados)
           ? data.analysis.camposNaoIdentificados
           : [],
-        rawText: combinedTextInput || fileSummary
+        rawText: combinedTextInput || data.analysis.rawText || fileSummary
       };
 
+      // Pin the newly analyzed edital BEFORE triggering history / parent updates so useEffect never overwrites it
+      pinnedEditalRef.current = analysisResult;
+      onSelectEdital?.(analysisResult);
+
+      const resolved = extractResolvedEditalFields(analysisResult);
       const historyTitle =
-        analysisResult.identificacaoCertame?.identificacaoNumerica &&
-        analysisResult.identificacaoCertame?.orgaoComprador
-          ? `${analysisResult.identificacaoCertame.identificacaoNumerica} - ${analysisResult.identificacaoCertame.orgaoComprador}`
-          : analysisResult.identificacaoCertame?.orgaoComprador ||
-            (analysisResult.descricaoProduto
-              ? `Edital - ${analysisResult.descricaoProduto.slice(0, 48)}`
-              : fileSummary);
+        resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]" && resolved.orgao !== "[NOME DO ÓRGÃO]"
+          ? `${resolved.pregao} - ${resolved.orgao}`
+          : resolved.orgao !== "[NOME DO ÓRGÃO]"
+            ? resolved.orgao
+            : resolved.objeto !== "[OBJETO DA LICITAÇÃO]"
+              ? `Edital - ${resolved.objeto.slice(0, 48)}`
+              : fileSummary;
 
-      await addEditalToHistory(analysisResult, historyTitle);
+      try {
+        await addEditalToHistory(analysisResult, historyTitle);
+      } catch (historyErr) {
+        console.warn("Aviso ao registrar edital no histórico:", historyErr);
+      }
 
-      setAnalyzedEditais((prev) => [analysisResult, ...prev]);
+      setAnalyzedEditais((prev) => [analysisResult, ...prev.filter((item) => item !== analysisResult)]);
       setSelectedEditalIndex(0);
       setEditalSourceMode("analyzed");
 
@@ -1067,10 +1394,13 @@ export default function CreateDocTab({
   // Emit current selected template in 1 click
   const handleOneClickEmit = () => {
     const targetEdital = getCurrentEdital();
+    hasManualUserEditsRef.current = false;
     const filledText = applyLocalSubstitutions(selectedTemplate.defaultMarkdown, targetEdital);
-    const suffix = targetEdital?.identificacaoCertame?.identificacaoNumerica
-      ? ` — ${targetEdital.identificacaoCertame.identificacaoNumerica}`
-      : "";
+    const resolved = extractResolvedEditalFields(targetEdital);
+    const suffix =
+      targetEdital && resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+        ? ` — ${resolved.pregao}`
+        : "";
     setDocTitle(`${selectedTemplate.title}${suffix}`);
     setDocumentContent(filledText);
     confetti({ particleCount: 35, spread: 55, origin: { y: 0.75 } });
@@ -1257,14 +1587,16 @@ Mantenha marcadores claros como [RAZÃO SOCIAL DA EMPRESA], [CNPJ DA EMPRESA], [
       let editalContextStr = "";
       const selectedEdital = getCurrentEdital();
       if (editalSourceMode === "analyzed" && selectedEdital) {
+        const resolved = extractResolvedEditalFields(selectedEdital);
         editalContextStr = `
 [DADOS DO EDITAL ANALISADO SELECIONADO]
-- Órgão Comprador: ${selectedEdital.identificacaoCertame?.orgaoComprador || "[NOME DO ÓRGÃO]"}
-- Modalidade / Número do Edital: ${selectedEdital.identificacaoCertame?.identificacaoNumerica || "[NÚMERO DO EDITAL / PROCESSO]"}
-- Objeto do Certame: ${selectedEdital.descricaoProduto || "[OBJETO DA LICITAÇÃO]"}
-- Valor Estimado: ${selectedEdital.viabilidadeFinanceira?.valorEstimado || "R$ [INSERIR VALOR]"}
-- Prazo de Entrega Exigido: ${selectedEdital.prazoEntrega || selectedEdital.logisticaCronograma?.prazoEntregaReal || "Conforme Edital"}
-- Prazo de Pagamento: ${selectedEdital.prazoPagamento || selectedEdital.viabilidadeFinanceira?.prazoPagamento || "Conforme Edital"}
+- Órgão Comprador: ${resolved.orgao} (CNPJ: ${resolved.cnpjOrgao})
+- Modalidade / Número do Edital: ${resolved.pregao}
+- Objeto do Certame: ${resolved.objeto}
+- Valor Estimado: ${resolved.valor}
+- Prazo de Entrega Exigido: ${resolved.prazo}
+- Prazo de Pagamento: ${resolved.pagamento}
+${resolved.blocoItensAtestado ? `\n${resolved.blocoItensAtestado}\n` : ""}
 ${selectedEdital.rawText ? `- Resumo do Edital: ${selectedEdital.rawText.slice(0, 1400)}` : ""}
 `;
       } else if (editalSourceMode === "new" && newEditalText.trim()) {
@@ -1385,6 +1717,7 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
 
     return (
       <div
+        key={`a4-${selectedTemplate.id}-${content.length}-${sigName}-${sigDocs}`}
         ref={paperEditableRef}
         contentEditable={isEditable && editorMode === "visual"}
         suppressContentEditableWarning={true}
@@ -1862,6 +2195,10 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                     const idx = parseInt(val.replace("analyzed_", ""), 10);
                     setSelectedEditalIndex(idx);
                     const chosenEdital = analyzedEditais[idx] || activeEdital;
+                    if (chosenEdital) {
+                      pinnedEditalRef.current = chosenEdital;
+                      onSelectEdital?.(chosenEdital);
+                    }
                     handleSelectTemplate(selectedTemplate, chosenEdital, false);
                   }
                 }}
@@ -1871,12 +2208,20 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                 </SelectTrigger>
                 <SelectContent>
                   {analyzedEditais.length > 0 ? (
-                    analyzedEditais.map((ed, idx) => (
-                      <SelectItem key={idx} value={`analyzed_${idx}`}>
-                        {ed.identificacaoCertame?.identificacaoNumerica || `Edital Analisado #${idx + 1}`} —{" "}
-                        {ed.identificacaoCertame?.orgaoComprador?.slice(0, 32) || "Órgão Licitante"}
-                      </SelectItem>
-                    ))
+                    analyzedEditais.map((ed, idx) => {
+                      const resolved = extractResolvedEditalFields(ed);
+                      const numLabel =
+                        resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+                          ? resolved.pregao
+                          : `Edital Analisado #${idx + 1}`;
+                      const orgaoLabel =
+                        resolved.orgao !== "[NOME DO ÓRGÃO]" ? resolved.orgao.slice(0, 32) : "Órgão Licitante";
+                      return (
+                        <SelectItem key={idx} value={`analyzed_${idx}`}>
+                          {numLabel} — {orgaoLabel}
+                        </SelectItem>
+                      );
+                    })
                   ) : (
                     <SelectItem value="analyzed_0">
                       Placeholders Sigilosos ([NOME DO ÓRGÃO])
@@ -2298,16 +2643,19 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                 </Button>
 
                 <div className="absolute top-full left-0 mt-1 w-60 bg-popover text-popover-foreground border border-border rounded-xl shadow-xl p-1.5 hidden group-hover:block z-50 space-y-0.5">
-                  {[
-                    { label: "Razão Social", val: companyData.razonSocial || "[RAZÃO SOCIAL DA EMPRESA]" },
-                    { label: "CNPJ", val: companyData.cnpj || "[CNPJ DA EMPRESA]" },
-                    { label: "Endereço", val: companyData.address || "[ENDEREÇO DA EMPRESA]" },
-                    { label: "Representante", val: companyData.representativeName || "[NOME DO REPRESENTANTE LEGAL]" },
-                    { label: "CPF", val: companyData.representativeCpf || "[CPF DO REPRESENTANTE]" },
-                    { label: "Órgão Licitante", val: getCurrentEdital()?.identificacaoCertame?.orgaoComprador || "[NOME DO ÓRGÃO]" },
-                    { label: "Nº do Edital", val: getCurrentEdital()?.identificacaoCertame?.identificacaoNumerica || "[NÚMERO DO EDITAL / PROCESSO]" },
-                    { label: "Objeto", val: getCurrentEdital()?.descricaoProduto || "[OBJETO DA LICITAÇÃO]" }
-                  ].map(v => (
+                  {(() => {
+                    const resolved = extractResolvedEditalFields(getCurrentEdital());
+                    return [
+                      { label: "Razão Social", val: companyData.razonSocial || "[RAZÃO SOCIAL DA EMPRESA]" },
+                      { label: "CNPJ", val: companyData.cnpj || "[CNPJ DA EMPRESA]" },
+                      { label: "Endereço", val: companyData.address || "[ENDEREÇO DA EMPRESA]" },
+                      { label: "Representante", val: companyData.representativeName || "[NOME DO REPRESENTANTE LEGAL]" },
+                      { label: "CPF", val: companyData.representativeCpf || "[CPF DO REPRESENTANTE]" },
+                      { label: "Órgão Licitante", val: resolved.orgao },
+                      { label: "Nº do Edital", val: resolved.pregao },
+                      { label: "Objeto", val: resolved.objeto }
+                    ];
+                  })().map(v => (
                     <button
                       key={v.label}
                       type="button"
@@ -2415,7 +2763,10 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                 {editorMode === "markdown" ? (
                   <Textarea
                     value={documentContent}
-                    onChange={(e) => setDocumentContent(e.target.value)}
+                    onChange={(e) => {
+                      hasManualUserEditsRef.current = true;
+                      setDocumentContent(e.target.value);
+                    }}
                     className="w-full min-h-[460px] bg-slate-50 text-slate-900 border-slate-300 font-mono text-xs leading-relaxed p-3.5 rounded-lg"
                     style={{ backgroundColor: "#f8fafc", color: "#0f172a" }}
                     placeholder="Edite o conteúdo do documento aqui..."
@@ -2534,18 +2885,30 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                         .filter(({ ed }) => {
                           if (!modalEditalSearch.trim()) return true;
                           const q = modalEditalSearch.toLowerCase();
-                          const orgao = (ed.identificacaoCertame?.orgaoComprador || "").toLowerCase();
-                          const num = (ed.identificacaoCertame?.identificacaoNumerica || "").toLowerCase();
+                          const resolved = extractResolvedEditalFields(ed);
+                          const orgao = resolved.orgao.toLowerCase();
+                          const num = resolved.pregao.toLowerCase();
                           const mod = (ed.identificacaoCertame?.modalidade || "").toLowerCase();
-                          const obj = (ed.descricaoProduto || "").toLowerCase();
+                          const obj = resolved.objeto.toLowerCase();
                           return orgao.includes(q) || num.includes(q) || mod.includes(q) || obj.includes(q);
                         })
                         .map(({ ed, originalIdx }) => {
-                          const orgao = ed.identificacaoCertame?.orgaoComprador || "Órgão Licitante";
-                          const num = ed.identificacaoCertame?.identificacaoNumerica || `Edital #${originalIdx + 1}`;
-                          const mod = ed.identificacaoCertame?.modalidade || "Licitação";
-                          const objeto = ed.descricaoProduto || "Objeto conforme Termo de Referência do Edital";
-                          const valor = ed.viabilidadeFinanceira?.valorEstimado;
+                          const resolved = extractResolvedEditalFields(ed);
+                          const orgao = resolved.orgao !== "[NOME DO ÓRGÃO]" ? resolved.orgao : "Órgão Licitante";
+                          const num =
+                            resolved.pregao !== "[NÚMERO DO EDITAL / PROCESSO]"
+                              ? resolved.pregao
+                              : `Edital #${originalIdx + 1}`;
+                          const mod = !isEditalPlaceholderValue(ed.identificacaoCertame?.modalidade)
+                            ? ed.identificacaoCertame?.modalidade
+                            : "Licitação";
+                          const objeto =
+                            resolved.objeto !== "[OBJETO DA LICITAÇÃO]"
+                              ? resolved.objeto
+                              : "Objeto conforme Termo de Referência do Edital";
+                          const valor = !isEditalPlaceholderValue(ed.viabilidadeFinanceira?.valorEstimado)
+                            ? ed.viabilidadeFinanceira?.valorEstimado
+                            : undefined;
                           const qtdItens = ed.itensEdital?.length || 0;
                           const isCurrent = editalSourceMode === "analyzed" && selectedEditalIndex === originalIdx;
 

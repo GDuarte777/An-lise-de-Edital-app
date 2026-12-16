@@ -9,6 +9,12 @@ import { CompanyData, DisputaRow, EditalAnalysis } from "./types";
 import EditalAnalyzerTab from "./components/EditalAnalyzerTab";
 import { resetEditalHistory } from "./utils/editalHistory";
 import { DossieNavigationIntent } from "./utils/disputaDossie";
+import {
+  carregarConfigAutopilot,
+  sincronizarConfigAutopilotComServidor,
+  sincronizarResultadosDoServidorAutopilot,
+  verificarEDispararAgendamentoAutopilot,
+} from "./utils/radarAutopilot";
 import FloatingAiChat from "./components/FloatingAiChat";
 import DocPreviewModal from "./components/DocPreviewModal";
 import {
@@ -140,11 +146,35 @@ export default function App() {
       setRadarMontado(true);
     }
   }, [activeTab]);
+
+  // Agendador global e sincronização automática do Piloto Automático IA (11:00 e 18:00 todos os dias, sem ação humana)
+  useEffect(() => {
+    const cfgInicial = carregarConfigAutopilot();
+    if (cfgInicial.objetos.length > 0) {
+      sincronizarConfigAutopilotComServidor(cfgInicial);
+    }
+    void sincronizarResultadosDoServidorAutopilot();
+
+    const checar = () => {
+      verificarEDispararAgendamentoAutopilot(new Date());
+    };
+    const inicial = window.setTimeout(checar, 4_000);
+    const intervalo = window.setInterval(checar, 30_000);
+    const syncServidorIntervalo = window.setInterval(() => {
+      void sincronizarResultadosDoServidorAutopilot();
+    }, 5 * 60_000);
+    return () => {
+      window.clearTimeout(inicial);
+      window.clearInterval(intervalo);
+      window.clearInterval(syncServidorIntervalo);
+    };
+  }, []);
   const [calcSubView, setCalcSubView] = useState<"pricing" | "comparator">("pricing");
   const [capagFocusQuery, setCapagFocusQuery] = useState<{
     uf?: string;
     municipio?: string;
     orgao?: string;
+    esfera?: "Município" | "Estado";
   } | null>(null);
   const [dossieNavigationIntent, setDossieNavigationIntent] = useState<DossieNavigationIntent | null>(null);
 
@@ -279,32 +309,42 @@ export default function App() {
   const loadUserDataFromSupabase = async (user: any) => {
     if (!user) return;
     try {
-      // 1. Fetch Company Data
+      // 1. Fetch Company Data (preserving any non-empty fields already saved locally)
+      let localSavedCompany: Partial<CompanyData> = {};
+      try {
+        const rawLocalCompany = localStorage.getItem("aip_company_data");
+        if (rawLocalCompany) {
+          localSavedCompany = JSON.parse(rawLocalCompany);
+        }
+      } catch {
+        // ignore parse errors
+      }
+
       const dbCompany = await fetchCompanyDataFromSupabase();
       if (dbCompany) {
         const loadedCompany: CompanyData = {
-          razonSocial: dbCompany.razon_social || "",
-          cnpj: dbCompany.cnpj || "",
-          address: dbCompany.address || "",
-          phone: dbCompany.phone || "",
-          email: dbCompany.email || "",
-          representativeName: dbCompany.representative_name || "",
-          representativeCpf: dbCompany.representative_cpf || "",
-          bankDetails: dbCompany.bank_details || ""
+          razonSocial: dbCompany.razon_social || localSavedCompany.razonSocial || "",
+          cnpj: dbCompany.cnpj || localSavedCompany.cnpj || "",
+          address: dbCompany.address || localSavedCompany.address || "",
+          phone: dbCompany.phone || localSavedCompany.phone || "",
+          email: dbCompany.email || localSavedCompany.email || "",
+          representativeName: dbCompany.representative_name || localSavedCompany.representativeName || "",
+          representativeCpf: dbCompany.representative_cpf || localSavedCompany.representativeCpf || "",
+          bankDetails: dbCompany.bank_details || localSavedCompany.bankDetails || ""
         };
         setCompanyData(loadedCompany);
         localStorage.setItem("aip_company_data", JSON.stringify(loadedCompany));
       } else if (user?.user_metadata) {
         const meta = user.user_metadata;
         const loadedCompany: CompanyData = {
-          razonSocial: "",
-          cnpj: "",
-          address: "",
-          phone: meta.phone || "",
-          email: user.email || "",
-          representativeName: meta.full_name || "",
-          representativeCpf: "",
-          bankDetails: ""
+          razonSocial: localSavedCompany.razonSocial || "",
+          cnpj: localSavedCompany.cnpj || "",
+          address: localSavedCompany.address || "",
+          phone: localSavedCompany.phone || meta.phone || "",
+          email: localSavedCompany.email || user.email || "",
+          representativeName: localSavedCompany.representativeName || meta.full_name || "",
+          representativeCpf: localSavedCompany.representativeCpf || "",
+          bankDetails: localSavedCompany.bankDetails || ""
         };
         setCompanyData(loadedCompany);
         localStorage.setItem("aip_company_data", JSON.stringify(loadedCompany));
@@ -836,6 +876,7 @@ export default function App() {
                   <CreateDocTab
                     companyData={companyData}
                     activeEdital={activeEdital}
+                    onSelectEdital={setActiveEdital}
                     onOpenDocPreview={handleOpenDocPreview}
                   />
                 ) : activeTab === "notepad" ? (

@@ -4,8 +4,14 @@ import {
   Search, ShieldCheck, MapPin, Calendar, Clock, Landmark, Coins,
   ExternalLink, Sparkles, RefreshCw, AlertCircle, FileText, CheckCircle2,
   Filter, Info, ChevronLeft, ChevronRight, ChevronDown, X, Check, Building2, SlidersHorizontal, RotateCcw, Download, Eye, Link2, LayoutGrid, List, Globe,
-  Bookmark, BookmarkCheck
+  Bookmark, BookmarkCheck, Bot
 } from "lucide-react";
+import AutopilotAccessGate from "./AutopilotAccessGate";
+import RadarAutopilotTab from "./RadarAutopilotTab";
+import {
+  carregarConfigAutopilot,
+  sincronizarResultadosDoServidorAutopilot,
+} from "../utils/radarAutopilot";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { Checkbox } from "./ui/checkbox";
@@ -38,6 +44,9 @@ import {
 import {
   resolverCapagPorOrgaoOuLocal,
   obterEstiloNotaCapag,
+  extrairLocalidadeDeTexto,
+  sincronizarCapagOficialMunicipios,
+  assinarAtualizacaoCapag,
 } from "../utils/capagData";
 import {
   lerDisputasSalvasLocal,
@@ -50,7 +59,7 @@ import {
 
 interface RadarOportunidadesTabProps {
   onSelectForAnalysis: (text: string) => void;
-  onNavigateToCapag?: (focus: { uf?: string; municipio?: string; orgao?: string }) => void;
+  onNavigateToCapag?: (focus: { uf?: string; municipio?: string; orgao?: string; esfera?: "Município" | "Estado" }) => void;
   isActive?: boolean;
 }
 
@@ -63,6 +72,8 @@ interface LicitacaoDetailed {
   cnpjOrgao?: string;
   uf: string;
   municipio: string;
+  codigoIbge?: string;
+  esferaId?: string;
   unidade: string;
   uasg?: string;
   objeto: string;
@@ -184,7 +195,28 @@ export default function RadarOportunidadesTab({
   const [periodDays, setPeriodDays] = useState<number>(90);
 
   // UI & Data States
-  const [radarSubTab, setRadarSubTab] = useState<"explorar" | "salvos">("explorar");
+  const [radarSubTab, setRadarSubTab] = useState<"explorar" | "salvos" | "piloto_ia">("explorar");
+  const [autopilotAtivoBadge, setAutopilotAtivoBadge] = useState<boolean>(
+    () => carregarConfigAutopilot().ativo
+  );
+  const [autopilotNotificacoesCount, setAutopilotNotificacoesCount] = useState<number>(0);
+  useEffect(() => {
+    const syncAtivo = () => setAutopilotAtivoBadge(carregarConfigAutopilot().ativo);
+    const onRead = () => setAutopilotNotificacoesCount(0);
+    window.addEventListener("aip_autopilot_config_updated", syncAtivo);
+    window.addEventListener("aip_autopilot_notifications_read", onRead);
+    let ativo = true;
+    void sincronizarResultadosDoServidorAutopilot().then((status) => {
+      if (ativo && status) {
+        setAutopilotNotificacoesCount(status.notificacoesNaoLidas?.length || 0);
+      }
+    });
+    return () => {
+      ativo = false;
+      window.removeEventListener("aip_autopilot_config_updated", syncAtivo);
+      window.removeEventListener("aip_autopilot_notifications_read", onRead);
+    };
+  }, []);
   const [disputasSalvas, setDisputasSalvas] = useState<DisputaSalvaRadar[]>(() => lerDisputasSalvasLocal());
   const [buscaSalvos, setBuscaSalvos] = useState<string>("");
   const [viewMode, setViewMode] = useState<"list" | "card">("card");
@@ -219,9 +251,19 @@ export default function RadarOportunidadesTab({
   const [showFontesPicker, setShowFontesPicker] = useState<boolean>(false);
   const [ufSearchQuery, setUfSearchQuery] = useState<string>("");
   const [fonteSearchQuery, setFonteSearchQuery] = useState<string>("");
+  const [, setCapagVersion] = useState<number>(0);
   const fetchGenerationRef = useRef<number>(0);
   const filtersGridRef = useRef<HTMLDivElement>(null);
   const skipNextAutoFetchRef = useRef<boolean>(false);
+
+  // Sincroniza base oficial municipal CAPAG (STN) em segundo plano para atualizar badges das cidades
+  useEffect(() => {
+    const unsubscribe = assinarAtualizacaoCapag(() => {
+      setCapagVersion((v) => v + 1);
+    });
+    void sincronizarCapagOficialMunicipios();
+    return unsubscribe;
+  }, []);
 
   const fecharTodosOsSeletores = () => {
     setShowStatePicker(false);
@@ -400,9 +442,28 @@ export default function RadarOportunidadesTab({
           const linkDirect = item.linkPNCP || (cnpj ? `https://pncp.gov.br/app/editais/${cnpj}/${ano}/${seq}` : `https://pncp.gov.br/app/editais?q=${encodeURIComponent(numControle)}`);
 
           const orgaoNome = item.orgaoEntidade?.razaoSocial || "Órgão Público Proponente";
-          const ufSigla = item.unidadeOrgao?.ufSigla || item.uf || (ufsAtivas.length === 1 ? ufsAtivas[0] : "BR");
-          const municipioNome = item.unidadeOrgao?.municipioNome || "Município Atendido";
           const unidadeNome = item.unidadeOrgao?.nomeUnidade || "Setor de Licitações e Compras";
+          const localExtraido = extrairLocalidadeDeTexto(`${orgaoNome} ${unidadeNome}`, item.unidadeOrgao?.ufSigla || item.uf);
+          const ufSigla =
+            item.unidadeOrgao?.ufSigla ||
+            item.uf ||
+            localExtraido.uf ||
+            (ufsAtivas.length === 1 ? ufsAtivas[0] : "BR");
+          const municipioNome =
+            item.unidadeOrgao?.municipioNome ||
+            item.municipio_nome ||
+            localExtraido.municipio ||
+            "Município Atendido";
+          const codigoIbgeItem =
+            item.unidadeOrgao?.codigoIbge ||
+            item.codigoIbge ||
+            item.municipio_id ||
+            undefined;
+          const esferaIdItem =
+            item.orgaoEntidade?.esferaId ||
+            item.esferaId ||
+            item.esfera_id ||
+            undefined;
           const uasgFormatted = item.uasg || (item.unidadeOrgao?.codigoUnidade ? `UASG ${item.unidadeOrgao.codigoUnidade}` : "");
           const desc = String(item.objetoCompra || item.objeto || "Objeto não informado no registro do PNCP.").trim();
           const tituloPncp =
@@ -471,6 +532,8 @@ export default function RadarOportunidadesTab({
             cnpjOrgao: cnpj,
             uf: ufSigla,
             municipio: municipioNome,
+            codigoIbge: codigoIbgeItem ? String(codigoIbgeItem) : undefined,
+            esferaId: esferaIdItem ? String(esferaIdItem) : undefined,
             unidade: unidadeNome,
             uasg: uasgFormatted,
             objeto: desc,
@@ -880,6 +943,12 @@ export default function RadarOportunidadesTab({
         linkPNCP: item.linkPNCP,
         dataEncerramentoProposta: item.dataEncerramentoProposta,
         dataAberturaProposta: item.dataAberturaProposta,
+        uf: item.uf,
+        municipio: item.municipio,
+        codigoIbge: item.codigoIbge,
+        orgao: item.orgao,
+        unidade: item.unidade,
+        esferaId: item.esferaId,
         file: resultado.arquivo,
         files: [resultado.arquivo],
         explicitSelection: true,
@@ -970,6 +1039,12 @@ export default function RadarOportunidadesTab({
         linkPNCP: item.linkPNCP,
         dataEncerramentoProposta: item.dataEncerramentoProposta,
         dataAberturaProposta: item.dataAberturaProposta,
+        uf: item.uf,
+        municipio: item.municipio,
+        codigoIbge: item.codigoIbge,
+        orgao: item.orgao,
+        unidade: item.unidade,
+        esferaId: item.esferaId,
         file: arquivosProntos[0],
         files: arquivosProntos,
         explicitSelection: true,
@@ -1042,6 +1117,12 @@ export default function RadarOportunidadesTab({
       linkPNCP: item.linkPNCP,
       dataEncerramentoProposta: item.dataEncerramentoProposta,
       dataAberturaProposta: item.dataAberturaProposta,
+      uf: item.uf,
+      municipio: item.municipio,
+      codigoIbge: item.codigoIbge,
+      orgao: item.orgao,
+      unidade: item.unidade,
+      esferaId: item.esferaId,
     };
 
     onSelectForAnalysis(campos.join("\n"));
@@ -1061,6 +1142,12 @@ export default function RadarOportunidadesTab({
         linkPNCP: item.linkPNCP,
         dataEncerramentoProposta: item.dataEncerramentoProposta,
         dataAberturaProposta: item.dataAberturaProposta,
+        uf: item.uf,
+        municipio: item.municipio,
+        codigoIbge: item.codigoIbge,
+        orgao: item.orgao,
+        unidade: item.unidade,
+        esferaId: item.esferaId,
       };
       setActiveItem(null);
       const linhaPrazo = item.dataEncerramentoProposta
@@ -1155,6 +1242,44 @@ export default function RadarOportunidadesTab({
             >
               {disputasSalvas.length}
             </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={radarSubTab === "piloto_ia"}
+            onClick={() => setRadarSubTab("piloto_ia")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer ${
+              radarSubTab === "piloto_ia"
+                ? "bg-primary text-primary-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/70"
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" />
+            <span>Piloto Automático IA</span>
+            {autopilotNotificacoesCount > 0 && (
+              <span
+                className={`ml-0.5 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-extrabold leading-none tabular-nums ${
+                  radarSubTab === "piloto_ia"
+                    ? "bg-primary-foreground/20 text-primary-foreground"
+                    : "bg-primary/15 text-primary"
+                }`}
+                title={`${autopilotNotificacoesCount} nova(s) execução(ões) do servidor em segundo plano`}
+              >
+                +{autopilotNotificacoesCount}
+              </span>
+            )}
+            {autopilotAtivoBadge && (
+              <span
+                className={`ml-0.5 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none ${
+                  radarSubTab === "piloto_ia"
+                    ? "bg-primary-foreground/20 text-primary-foreground"
+                    : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                }`}
+              >
+                ATIVO
+              </span>
+            )}
           </button>
         </div>
 
@@ -1872,7 +1997,11 @@ export default function RadarOportunidadesTab({
                     const capagEnte = resolverCapagPorOrgaoOuLocal({
                       uf: item.uf,
                       municipio: item.municipio,
+                      codigoIbge: item.codigoIbge,
                       orgao: item.orgao,
+                      unidade: item.unidade,
+                      esferaId: item.esferaId,
+                      priorizarMunicipio: true,
                     });
                     const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
                     return (
@@ -2039,7 +2168,11 @@ export default function RadarOportunidadesTab({
                     const capagEnte = resolverCapagPorOrgaoOuLocal({
                       uf: item.uf,
                       municipio: item.municipio,
+                      codigoIbge: item.codigoIbge,
                       orgao: item.orgao,
+                      unidade: item.unidade,
+                      esferaId: item.esferaId,
+                      priorizarMunicipio: true,
                     });
                     const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
                     return (
@@ -2347,6 +2480,8 @@ export default function RadarOportunidadesTab({
                   uf: item.uf,
                   municipio: item.municipio,
                   orgao: item.orgao,
+                  unidade: item.unidade,
+                  priorizarMunicipio: true,
                 });
                 const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
                 const salvoData = item.salvoEm
@@ -2457,6 +2592,8 @@ export default function RadarOportunidadesTab({
                   uf: item.uf,
                   municipio: item.municipio,
                   orgao: item.orgao,
+                  unidade: item.unidade,
+                  priorizarMunicipio: true,
                 });
                 const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
                 const salvoData = item.salvoEm
@@ -2563,6 +2700,31 @@ export default function RadarOportunidadesTab({
             </div>
           )}
         </Card>
+      )}
+
+      {/* Aba dedicada: Piloto Automático IA (com portão temporário de senha para testes em produção) */}
+      {radarSubTab === "piloto_ia" && (
+        <AutopilotAccessGate>
+          {(onLockAccess) => (
+            <RadarAutopilotTab
+              allUfs={ALL_UFS}
+              allModalidades={ALL_MODALIDADES}
+              allFontes={ALL_FONTES_PNCP}
+              currentRadarFilters={{
+                ufs: selectedUfs,
+                cidadeOrgao: cityQuery,
+                modalidades: selectedModalidades,
+                fontes: selectedFontes,
+                status: statusFiltro,
+                valorMin,
+                valorMax,
+                periodDays,
+              }}
+              onSelectForAnalysis={onSelectForAnalysis}
+              onLockAccess={onLockAccess}
+            />
+          )}
+        </AutopilotAccessGate>
       )}
 
       {/* Popup Modal: Ficha Oficial do Edital (abre somente quando o usuário clica em uma licitação ou em "Ver detalhes") */}
@@ -2706,9 +2868,17 @@ export default function RadarOportunidadesTab({
                   const capagEnte = resolverCapagPorOrgaoOuLocal({
                     uf: activeItem.uf,
                     municipio: activeItem.municipio,
+                    codigoIbge: activeItem.codigoIbge,
                     orgao: activeItem.orgao,
+                    unidade: activeItem.unidade,
+                    esferaId: activeItem.esferaId,
+                    priorizarMunicipio: true,
                   });
                   const capagEstilo = obterEstiloNotaCapag(capagEnte.notaCapag);
+                  const rotuloEnteCapag =
+                    capagEnte.esfera === "Município"
+                      ? `Município de ${capagEnte.nome}/${capagEnte.uf}`
+                      : capagEnte.nome;
                   return (
                     <div className={`p-3.5 rounded-xl border ${capagEstilo.badgeBg} ${capagEstilo.badgeBorder} space-y-2.5`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2716,10 +2886,10 @@ export default function RadarOportunidadesTab({
                           <ShieldCheck className={`w-4 h-4 shrink-0 ${capagEstilo.badgeText}`} />
                           <div>
                             <span className="text-[8px] font-mono uppercase tracking-wider font-bold text-muted-foreground block">
-                              Saúde Fiscal &amp; Capacidade de Pagamento (CAPAG / Tesouro Nacional)
+                              Saúde Fiscal &amp; Capacidade de Pagamento (CAPAG {capagEnte.esfera === "Município" ? "Municipal" : capagEnte.esfera} / Tesouro Nacional)
                             </span>
                             <p className={`text-xs font-extrabold ${capagEstilo.badgeText}`}>
-                              Nota CAPAG {capagEnte.notaCapag} — {capagEnte.veredito.statusPagador} ({capagEnte.nome})
+                              Nota CAPAG {capagEnte.notaCapag} — {capagEnte.veredito.statusPagador} ({rotuloEnteCapag})
                             </p>
                           </div>
                         </div>
@@ -2733,9 +2903,10 @@ export default function RadarOportunidadesTab({
                               const itemRef = activeItem;
                               setActiveItem(null);
                               onNavigateToCapag({
-                                uf: itemRef.uf,
-                                municipio: itemRef.municipio,
+                                uf: capagEnte.uf !== "BR" ? capagEnte.uf : itemRef.uf,
+                                municipio: capagEnte.esfera === "Município" ? capagEnte.nome : itemRef.municipio,
                                 orgao: itemRef.orgao,
+                                esfera: capagEnte.esfera === "Município" ? "Município" : capagEnte.esfera === "Estado" ? "Estado" : undefined,
                               });
                             }}
                             className="h-7 px-2.5 text-[10px] font-bold gap-1 bg-card"

@@ -343,7 +343,7 @@ interface EditalAnalyzerTabProps {
   onNavigateToDisputas?: () => void;
   onNavigateToHabilitacao?: () => void;
   onNavigateToCalculator?: () => void;
-  onNavigateToCapag?: (focus: { uf?: string; municipio?: string; orgao?: string }) => void;
+  onNavigateToCapag?: (focus: { uf?: string; municipio?: string; orgao?: string; esfera?: "Município" | "Estado" }) => void;
   dossieNavigationIntent?: DossieNavigationIntent | null;
   onConsumeDossieIntent?: () => void;
 }
@@ -371,6 +371,10 @@ export default function EditalAnalyzerTab({
 }: EditalAnalyzerTabProps) {
   const [textInput, setTextInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [loadingStage, setLoadingStage] = useState<string>("");
+  const [deepeningDossie, setDeepeningDossie] = useState(false);
+  const [deepenError, setDeepenError] = useState<string | null>(null);
+  const [deepenSuccess, setDeepenSuccess] = useState<string | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
   // Número de controle PNCP da contratação, quando a análise vem do Radar.
   // Permite ao servidor sobrepor os campos factuais com o dado oficial.
@@ -575,7 +579,11 @@ export default function EditalAnalyzerTab({
         linkPNCP: linkResolvido || editalObj.identificacaoCertame?.linkPNCP,
         idContratacaoPNCP: ctrlResolvido || editalObj.identificacaoCertame?.idContratacaoPNCP,
       },
-      ...((datasPncp?.dataEncerramentoProposta || datasPncp?.dataAberturaProposta || ctrlResolvido)
+      ...((datasPncp?.dataEncerramentoProposta ||
+        datasPncp?.dataAberturaProposta ||
+        ctrlResolvido ||
+        datasPncp?.municipio ||
+        datasPncp?.uf)
         ? {
             dadosOficiaisPNCP: {
               ...((editalObj as any).dadosOficiaisPNCP || {}),
@@ -586,6 +594,11 @@ export default function EditalAnalyzerTab({
               ...(datasPncp?.dataAberturaProposta
                 ? { dataAberturaProposta: datasPncp.dataAberturaProposta }
                 : {}),
+              ...(datasPncp?.uf ? { uf: datasPncp.uf } : {}),
+              ...(datasPncp?.municipio ? { municipio: datasPncp.municipio } : {}),
+              ...(datasPncp?.codigoIbge ? { codigoIbge: datasPncp.codigoIbge } : {}),
+              ...(datasPncp?.orgao ? { orgao: datasPncp.orgao } : {}),
+              ...(datasPncp?.esferaId ? { esferaId: datasPncp.esferaId } : {}),
             },
           }
         : {}),
@@ -1505,6 +1518,12 @@ export default function EditalAnalyzerTab({
         linkPNCP?: string;
         dataEncerramentoProposta?: string;
         dataAberturaProposta?: string;
+        uf?: string;
+        municipio?: string;
+        codigoIbge?: string;
+        orgao?: string;
+        unidade?: string;
+        esferaId?: string;
         explicitSelection?: boolean;
       }
     ) => Promise<void>
@@ -1513,8 +1532,8 @@ export default function EditalAnalyzerTab({
   useEffect(() => {
     const handleExternalText = () => {
       const extText = localStorage.getItem("aip_auto_analyze_text");
-      // O Radar pode repassar o PDF oficial do edital, o número de controle PNCP
-      // e a data limite oficial já carregada na lista/ficha.
+      // O Radar pode repassar o PDF oficial do edital, o número de controle PNCP,
+      // a cidade/UF do comprador e a data limite oficial já carregada na lista/ficha.
       const pendente = (window as any).__aipPendingEdital;
 
       const pendingFiles = Array.isArray(pendente?.files) && pendente.files.length > 0
@@ -1534,6 +1553,12 @@ export default function EditalAnalyzerTab({
         const radarAbertura = pendente?.dataAberturaProposta
           ? String(pendente.dataAberturaProposta).trim()
           : undefined;
+        const radarUf = pendente?.uf ? String(pendente.uf).trim().toUpperCase() : undefined;
+        const radarMunicipio = pendente?.municipio ? String(pendente.municipio).trim() : undefined;
+        const radarCodigoIbge = pendente?.codigoIbge ? String(pendente.codigoIbge).trim() : undefined;
+        const radarOrgao = pendente?.orgao ? String(pendente.orgao).trim() : undefined;
+        const radarUnidade = pendente?.unidade ? String(pendente.unidade).trim() : undefined;
+        const radarEsferaId = pendente?.esferaId ? String(pendente.esferaId).trim().toUpperCase() : undefined;
 
         setTextInput(nextText);
         setAttachedFiles(pendingFiles);
@@ -1552,6 +1577,12 @@ export default function EditalAnalyzerTab({
             linkPNCP: radarLink,
             dataEncerramentoProposta: radarEncerramento,
             dataAberturaProposta: radarAbertura,
+            uf: radarUf,
+            municipio: radarMunicipio,
+            codigoIbge: radarCodigoIbge,
+            orgao: radarOrgao,
+            unidade: radarUnidade,
+            esferaId: radarEsferaId,
             explicitSelection: isExplicitSelection,
           });
         }, 0);
@@ -1679,6 +1710,12 @@ export default function EditalAnalyzerTab({
       linkPNCP?: string;
       dataEncerramentoProposta?: string;
       dataAberturaProposta?: string;
+      uf?: string;
+      municipio?: string;
+      codigoIbge?: string;
+      orgao?: string;
+      unidade?: string;
+      esferaId?: string;
       explicitSelection?: boolean;
     }
   ) => {
@@ -1715,9 +1752,15 @@ export default function EditalAnalyzerTab({
 
     inFlightAnalyzeRef.current = true;
     setLoading(true);
+    setDeepenError(null);
+    setDeepenSuccess(null);
+    setLoadingStage("Etapa 1/2: Lendo documentos, mapeando itens e estrutura oficial...");
     // AbortController for 240s timeout
     const abortCtrl = new AbortController();
     const timeoutId = setTimeout(() => abortCtrl.abort(), 240_000);
+    const stageTimerId = setTimeout(() => {
+      setLoadingStage("Etapa 2/2: Auditoria forense adaptativa das cláusulas específicas do objeto...");
+    }, 11_000);
 
     try {
       let data: any;
@@ -1853,6 +1896,32 @@ export default function EditalAnalyzerTab({
             : [];
           const todosArquivosLidos = Array.from(new Set([...pacotePncp.nomesArquivosLidos, ...lidosServidor]));
 
+          const ufOficial =
+            det?.unidadeOrgao?.ufSigla ||
+            directPayload?.uf ||
+            (analysisResult as any).dadosOficiaisPNCP?.uf;
+          const municipioOficial =
+            det?.unidadeOrgao?.municipioNome ||
+            directPayload?.municipio ||
+            (analysisResult as any).dadosOficiaisPNCP?.municipio;
+          const codigoIbgeOficial =
+            det?.unidadeOrgao?.codigoIbge ||
+            directPayload?.codigoIbge ||
+            (analysisResult as any).dadosOficiaisPNCP?.codigoIbge;
+          const orgaoOficial =
+            det?.orgaoEntidade?.razaoSocial ||
+            det?.orgaoEntidade?.nomeRazaoSocial ||
+            directPayload?.orgao ||
+            (analysisResult as any).dadosOficiaisPNCP?.orgao;
+          const unidadeOficial =
+            det?.unidadeOrgao?.nomeUnidade ||
+            directPayload?.unidade ||
+            (analysisResult as any).dadosOficiaisPNCP?.unidade;
+          const esferaOficial =
+            det?.orgaoEntidade?.esferaId ||
+            directPayload?.esferaId ||
+            (analysisResult as any).dadosOficiaisPNCP?.esferaId;
+
           (analysisResult as any).dadosOficiaisPNCP = {
             ...((analysisResult as any).dadosOficiaisPNCP || {}),
             numeroControlePNCP: pacotePncp.numeroControlePNCP,
@@ -1862,12 +1931,28 @@ export default function EditalAnalyzerTab({
             dataAberturaProposta:
               det?.dataAberturaProposta ||
               (analysisResult as any).dadosOficiaisPNCP?.dataAberturaProposta,
+            ...(ufOficial ? { uf: String(ufOficial).trim().toUpperCase() } : {}),
+            ...(municipioOficial ? { municipio: String(municipioOficial).trim() } : {}),
+            ...(codigoIbgeOficial ? { codigoIbge: String(codigoIbgeOficial).replace(/\D/g, "") } : {}),
+            ...(orgaoOficial ? { orgao: String(orgaoOficial).trim() } : {}),
+            ...(unidadeOficial ? { unidade: String(unidadeOficial).trim() } : {}),
+            ...(esferaOficial ? { esferaId: String(esferaOficial).trim().toUpperCase() } : {}),
             arquivosLidosPNCP: todosArquivosLidos,
             consultadoEm: new Date().toISOString(),
           };
+        } else if (directPayload?.uf || directPayload?.municipio || directPayload?.orgao) {
+          (analysisResult as any).dadosOficiaisPNCP = {
+            ...((analysisResult as any).dadosOficiaisPNCP || {}),
+            ...(directPayload.uf ? { uf: directPayload.uf } : {}),
+            ...(directPayload.municipio ? { municipio: directPayload.municipio } : {}),
+            ...(directPayload.codigoIbge ? { codigoIbge: directPayload.codigoIbge } : {}),
+            ...(directPayload.orgao ? { orgao: directPayload.orgao } : {}),
+            ...(directPayload.unidade ? { unidade: directPayload.unidade } : {}),
+            ...(directPayload.esferaId ? { esferaId: directPayload.esferaId } : {}),
+          };
         }
 
-        // Garante a Data limite de recebimento oficial do PNCP como fonte prioritária:
+        // Garante a Data limite de recebimento oficial do PNCP e localização municipal como fonte prioritária:
         // 1) pacote/servidor, 2) metadados vindos do Radar, 3) consulta direta por ID,
         // 4) busca automática no PNCP por órgão/CNPJ/número para PDFs enviados do computador.
         let datasOficiaisFinais: DatasOficiaisPncp | null = {
@@ -1889,9 +1974,29 @@ export default function EditalAnalyzerTab({
             resolvedPncpControl ||
             analysisResult.identificacaoCertame?.idContratacaoPNCP ||
             analysisResult.idContratacaoPNCP,
+          uf:
+            pacotePncp?.detalhe?.unidadeOrgao?.ufSigla ||
+            (analysisResult as any).dadosOficiaisPNCP?.uf ||
+            directPayload?.uf,
+          municipio:
+            pacotePncp?.detalhe?.unidadeOrgao?.municipioNome ||
+            (analysisResult as any).dadosOficiaisPNCP?.municipio ||
+            directPayload?.municipio,
+          codigoIbge:
+            pacotePncp?.detalhe?.unidadeOrgao?.codigoIbge ||
+            (analysisResult as any).dadosOficiaisPNCP?.codigoIbge ||
+            directPayload?.codigoIbge,
+          orgao:
+            pacotePncp?.detalhe?.orgaoEntidade?.razaoSocial ||
+            (analysisResult as any).dadosOficiaisPNCP?.orgao ||
+            directPayload?.orgao,
+          esferaId:
+            pacotePncp?.detalhe?.orgaoEntidade?.esferaId ||
+            (analysisResult as any).dadosOficiaisPNCP?.esferaId ||
+            directPayload?.esferaId,
         };
 
-        if (!datasOficiaisFinais.dataEncerramentoProposta) {
+        if (!datasOficiaisFinais.dataEncerramentoProposta || !datasOficiaisFinais.municipio) {
           try {
             const idBusca =
               datasOficiaisFinais.numeroControlePNCP ||
@@ -1908,6 +2013,11 @@ export default function EditalAnalyzerTab({
                   consultada.dataEncerramentoProposta || datasOficiaisFinais.dataEncerramentoProposta,
                 dataAberturaProposta:
                   consultada.dataAberturaProposta || datasOficiaisFinais.dataAberturaProposta,
+                uf: datasOficiaisFinais.uf || consultada.uf,
+                municipio: datasOficiaisFinais.municipio || consultada.municipio,
+                codigoIbge: datasOficiaisFinais.codigoIbge || consultada.codigoIbge,
+                orgao: datasOficiaisFinais.orgao || consultada.orgao,
+                esferaId: datasOficiaisFinais.esferaId || consultada.esferaId,
               };
             }
           } catch {
@@ -1960,11 +2070,98 @@ export default function EditalAnalyzerTab({
       console.error("[handleAnalyze] Error:", e);
     } finally {
       clearTimeout(timeoutId);
+      clearTimeout(stageTimerId);
       inFlightAnalyzeRef.current = false;
       setLoading(false);
+      setLoadingStage("");
     }
   };
   handleAnalyzeRef.current = handleAnalyze;
+
+  const handleDeepenDossie = async () => {
+    if (!activeEdital || deepeningDossie) return;
+
+    const aiConfig = getActiveAiConfig();
+    const keyError = aiConfig.apiKey ? validateApiKeyFormat(aiConfig.apiKey, aiConfig.provider) : null;
+    if (keyError) {
+      setDeepenError(keyError);
+      return;
+    }
+
+    setDeepeningDossie(true);
+    setDeepenError(null);
+    setDeepenSuccess(null);
+
+    try {
+      const preparedAttachments =
+        attachedFiles.length > 0 ? await prepareAttachmentsForServer(attachedFiles) : [];
+      const fallbackRawText =
+        activeEdital.rawText && !/^Anexos\s*\(/i.test(activeEdital.rawText.trim())
+          ? activeEdital.rawText
+          : "";
+      const textToSend = textInput.trim() || fallbackRawText;
+      const pncpId =
+        activeEdital.identificacaoCertame?.idContratacaoPNCP ||
+        activeEdital.idContratacaoPNCP ||
+        pncpNumeroControle ||
+        undefined;
+      const selectedItemsPayload =
+        Array.isArray(activeEdital.itensEdital) &&
+        selectedItemNumbers.length > 0 &&
+        selectedItemNumbers.length < activeEdital.itensEdital.length
+          ? activeEdital.itensEdital.filter((it) => selectedItemNumbers.includes(it.numero))
+          : undefined;
+
+      const response = await apiFetch("/api/deepen-dossie", {
+        method: "POST",
+        body: {
+          analysis: activeEdital,
+          textInput: textToSend,
+          attachments: preparedAttachments,
+          selectedItems: selectedItemsPayload,
+          numeroControlePNCP: pncpId,
+        },
+      });
+
+      if (!response.ok) {
+        const errData = await readJsonResponseSafe(response);
+        throw new Error(errData.error || errData.message || `Erro ao aprofundar dossiê (${response.status}).`);
+      }
+
+      const data = await readJsonResponse(response);
+      if (data?.analysis) {
+        const updatedEdital: EditalAnalysis = {
+          ...activeEdital,
+          ...data.analysis,
+          rawText: activeEdital.rawText,
+        };
+        setActiveEdital(updatedEdital);
+        const matchedHistory = history.find(
+          (h) =>
+            h.analysis === activeEdital ||
+            (h.analysis.identificacaoCertame?.identificacaoNumerica &&
+              h.analysis.identificacaoCertame?.identificacaoNumerica ===
+                activeEdital.identificacaoCertame?.identificacaoNumerica &&
+              h.analysis.identificacaoCertame?.orgaoComprador ===
+                activeEdital.identificacaoCertame?.orgaoComprador) ||
+            h.analysis.descricaoProduto === activeEdital.descricaoProduto
+        );
+        if (matchedHistory) {
+          updateEditalInHistory(matchedHistory.id, updatedEdital, matchedHistory.title).catch(() => {});
+        }
+        const qtdSecoes = updatedEdital.dossieExecutivo?.secoesPersonalizadas?.length || 0;
+        setDeepenSuccess(
+          qtdSecoes > 0
+            ? `Auditoria forense concluída: ${qtdSecoes} ${qtdSecoes === 1 ? "seção específica adicionada" : "seções específicas adicionadas"} ao dossiê.`
+            : "Auditoria forense concluída e parâmetros oficiais aprofundados."
+        );
+      }
+    } catch (err: any) {
+      setDeepenError(err?.message || "Não foi possível aprofundar o dossiê neste momento.");
+    } finally {
+      setDeepeningDossie(false);
+    }
+  };
 
   // Helper for dynamic filtering of points & documents based on selectedItemNumbers
   const getFilteredArray = (array: string[] | undefined) => {
@@ -2380,7 +2577,7 @@ export default function EditalAnalyzerTab({
               {loading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Baixando Documentos e Analisando Edital com IA...
+                  {loadingStage || "Baixando Documentos e Analisando Edital com IA..."}
                 </>
               ) : (
                 <>
@@ -3245,6 +3442,10 @@ export default function EditalAnalyzerTab({
                 uasg={getUasg(activeEdital)}
                 dataHoraDisputa={getDataHoraDisputa(activeEdital)}
                 onNavigateToCapag={onNavigateToCapag}
+                onDeepenDossie={handleDeepenDossie}
+                isDeepening={deepeningDossie}
+                deepenError={deepenError}
+                deepenSuccess={deepenSuccess}
                 onSaveEditalDossie={(updatedEdital) => {
                   setActiveEdital(updatedEdital);
                   const matchedHistory = history.find(

@@ -332,6 +332,23 @@ export function normalizarItemBuscaIndexadaPncp(raw: any): any {
   const tituloDocumento = String(raw?.title || "").trim();
   const objetoCompra = String(raw?.description || raw?.objetoCompra || raw?.objeto || raw?.title || "").trim();
 
+  const codigoIbge = String(
+    raw?.municipio_id ||
+      raw?.codigo_ibge ||
+      raw?.unidadeOrgao?.codigoIbge ||
+      raw?.codigoIbge ||
+      ""
+  ).replace(/\D/g, "");
+
+  const esferaId = String(
+    raw?.esfera_id ||
+      raw?.orgaoEntidade?.esferaId ||
+      raw?.esferaId ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
+
   return {
     numeroControlePNCP: numeroControle,
     idContratacaoPNCP: numeroControle,
@@ -364,16 +381,20 @@ export function normalizarItemBuscaIndexadaPncp(raw: any): any {
     orcamentoSigiloso,
     fonteId,
     fonteNome,
+    esferaId: esferaId || undefined,
+    codigoIbge: codigoIbge || undefined,
     linkSistemaOrigem: raw?.link_sistema_origem || raw?.linkSistemaOrigem || "",
     orgaoEntidade: {
       cnpj,
       razaoSocial: orgaoNome,
+      ...(esferaId ? { esferaId } : {}),
     },
     unidadeOrgao: {
       ufSigla,
       municipioNome,
       codigoUnidade,
       nomeUnidade,
+      ...(codigoIbge ? { codigoIbge } : {}),
     },
     uasg: codigoUnidade
       ? `UASG ${codigoUnidade}${nomeUnidade ? ` - ${nomeUnidade}` : ""}`

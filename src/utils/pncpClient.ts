@@ -1363,6 +1363,11 @@ export interface DatasOficiaisPncp {
   dataAberturaProposta?: string;
   linkPNCP?: string;
   numeroControlePNCP?: string;
+  uf?: string;
+  municipio?: string;
+  codigoIbge?: string;
+  orgao?: string;
+  esferaId?: string;
 }
 
 export function extrairCamposDatasOficiaisPncp(
@@ -1391,13 +1396,24 @@ export function extrairCamposDatasOficiaisPncp(
     raw.data_inicio_vigencia ||
     undefined;
 
-  if (!dataEncerramentoProposta && !dataAberturaProposta) return null;
+  const uf = raw.unidadeOrgao?.ufSigla || raw.uf || undefined;
+  const municipio = raw.unidadeOrgao?.municipioNome || raw.municipio_nome || raw.municipio || undefined;
+  const codigoIbge = raw.unidadeOrgao?.codigoIbge || raw.municipio_id || raw.codigoIbge || undefined;
+  const orgao = raw.orgaoEntidade?.razaoSocial || raw.orgao_nome || raw.orgao || undefined;
+  const esferaId = raw.orgaoEntidade?.esferaId || raw.esfera_id || raw.esferaId || undefined;
+
+  if (!dataEncerramentoProposta && !dataAberturaProposta && !municipio && !uf) return null;
 
   return {
     dataEncerramentoProposta: dataEncerramentoProposta ? String(dataEncerramentoProposta) : undefined,
     dataAberturaProposta: dataAberturaProposta ? String(dataAberturaProposta) : undefined,
     linkPNCP: raw.linkPNCP || defaults?.linkPNCP,
     numeroControlePNCP: raw.numeroControlePNCP || raw.idContratacaoPNCP || defaults?.numeroControlePNCP,
+    uf: uf ? String(uf).trim().toUpperCase() : undefined,
+    municipio: municipio ? String(municipio).trim() : undefined,
+    codigoIbge: codigoIbge ? String(codigoIbge).replace(/\D/g, "") : undefined,
+    orgao: orgao ? String(orgao).trim() : undefined,
+    esferaId: esferaId ? String(esferaId).trim().toUpperCase() : undefined,
   };
 }
 
