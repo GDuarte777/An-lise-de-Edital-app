@@ -4,6 +4,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
+import { extrairProdutoMarketplacePorLink } from "./src/server/marketplaceLinkExtractor";
 import {
   SINAIS_RELEVANCIA_EDITAL_EXTENDED,
   normalizeSecoesPersonalizadas,
@@ -5659,6 +5660,38 @@ app.post("/api/autopilot/access/logout", (req, res) => {
     autopilotGateSessions.delete(token);
   }
   return res.json({ ok: true });
+});
+
+// ─── Extrator seguro de metadados de produtos (Cotação Manual estilo Google Shopping) ─
+const LINK_EXTRACT_RATE_LIMIT_MAX = 30;
+const LINK_EXTRACT_RATE_WINDOW_MS = 60_000;
+const linkExtractRateMap = new Map<string, { count: number; resetAt: number }>();
+
+app.post("/api/cotacao-manual/extrair-link", async (req, res) => {
+  const agora = Date.now();
+  const ip = obterIpRequisicaoAutopilot(req);
+  const reg = linkExtractRateMap.get(ip);
+  if (reg && reg.resetAt > agora && reg.count >= LINK_EXTRACT_RATE_LIMIT_MAX) {
+    return res.status(429).json({
+      ok: false,
+      error: "Muitas coletas de links em sequência. Aguarde alguns segundos e tente novamente.",
+    });
+  }
+  linkExtractRateMap.set(ip, {
+    count: reg && reg.resetAt > agora ? reg.count + 1 : 1,
+    resetAt: reg && reg.resetAt > agora ? reg.resetAt : agora + LINK_EXTRACT_RATE_WINDOW_MS,
+  });
+
+  const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+  try {
+    const resultado = await extrairProdutoMarketplacePorLink(rawUrl);
+    return res.json(resultado);
+  } catch (err: any) {
+    return res.status(400).json({
+      ok: false,
+      error: err?.message || "Link inválido.",
+    });
+  }
 });
 
 // 10. Forward any remaining /api/* routes (e.g., /api/pncp/*, /api/robos/*) to Supabase Edge Function

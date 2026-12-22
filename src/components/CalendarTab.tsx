@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays, ChevronLeft, ChevronRight, ExternalLink, Filter, Landmark, AlertCircle, CalendarPlus,
   Plus, Pencil, Trash2, Link2, MessageSquarePlus, CalendarX, Sparkles, FileText, CheckCircle,
-  BriefcaseBusiness, ShieldAlert
+  BriefcaseBusiness, ShieldAlert, Calculator, Trophy
 } from "lucide-react";
 import { DisputaRow, DisputaStatus, DisputaStatusType, EditalAnalysis } from "../types";
 import {
@@ -52,6 +52,17 @@ import { extrairValorEstimadoDoEdital } from "../utils/dossieExecutivo";
 import { encontrarEditalDaDisputa } from "../utils/disputaDossie";
 import DisputaDateTag from "./DisputaDateTag";
 import AutopilotKitModal from "./AutopilotKitModal";
+import DisputaManualQuoteModal from "./DisputaManualQuoteModal";
+import {
+  COTACOES_MANUAIS_EVENT,
+  type CotacaoManualDisputa,
+  calcularMetricasOfertaExcel,
+  calcularResumoCotacaoManual,
+  carregarTodasCotacoesManuais,
+  marcarProdutoVencedorCotacao,
+  removerCotacaoManual,
+  salvarCotacaoManual,
+} from "../utils/cotacaoManualDisputa";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import { Badge } from "./ui/badge";
@@ -79,6 +90,10 @@ interface CalendarTabProps {
   onExternalDeleteDisputa?: (id: string) => Promise<void> | void;
   onVerDossie?: (row: DisputaRow) => void;
   disputasComDossie?: Set<string>;
+  onExternalApplyCotacaoTargets?: (
+    disputaId: string,
+    valores: { nossoValorAlvo: number; valorMinimoPiso: number }
+  ) => void;
 }
 
 const DEFAULT_CALENDAR_STATUS_TYPES: DisputaStatusType[] = [
@@ -140,6 +155,7 @@ export default function CalendarTab({
   onExternalDeleteDisputa,
   onVerDossie,
   disputasComDossie,
+  onExternalApplyCotacaoTargets,
 }: CalendarTabProps) {
   const [internalStatusTypes, setStatusTypes] = useState<DisputaStatusType[]>(() => {
     const saved = localStorage.getItem("aip_disputas_status_types");
@@ -196,6 +212,83 @@ export default function CalendarTab({
   const [disputaParaExcluir, setDisputaParaExcluir] = useState<DisputaRow | null>(null);
   const [excluindoDisputa, setExcluindoDisputa] = useState(false);
   const [kitModalAberto, setKitModalAberto] = useState<KitPrePreparadoDisputa | null>(null);
+  const [cotacoesManuais, setCotacoesManuais] = useState<Record<string, CotacaoManualDisputa>>(
+    () => carregarTodasCotacoesManuais()
+  );
+  const [disputaCotacaoAtiva, setDisputaCotacaoAtiva] = useState<DisputaRow | null>(null);
+
+  useEffect(() => {
+    const syncCotacoes = () => setCotacoesManuais(carregarTodasCotacoesManuais());
+    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
+    window.addEventListener("storage", syncCotacoes);
+    return () => {
+      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
+      window.removeEventListener("storage", syncCotacoes);
+    };
+  }, []);
+
+  const handleSalvarCotacaoManual = useCallback((cotacao: CotacaoManualDisputa) => {
+    setCotacoesManuais(salvarCotacaoManual(cotacao));
+  }, []);
+
+  const handleRemoverCotacaoManual = useCallback((disputaId: string) => {
+    setCotacoesManuais(removerCotacaoManual(disputaId));
+  }, []);
+
+  const handleMarcarVencedorCotacao = useCallback((disputaId: string, ofertaId: string) => {
+    setCotacoesManuais(marcarProdutoVencedorCotacao(disputaId, ofertaId));
+  }, []);
+
+  const handleAlternarVencedorRapido = useCallback(
+    (disputaId: string) => {
+      const cot = cotacoesManuais[disputaId];
+      if (!cot || cot.ofertas.length === 0) return;
+      if (!cot.ofertaSelecionadaId) {
+        const resumoAtual = calcularResumoCotacaoManual(cot, 0);
+        const alvoId = resumoAtual.ofertaPrincipal?.id || cot.ofertas[0].id;
+        setCotacoesManuais(marcarProdutoVencedorCotacao(disputaId, alvoId));
+        return;
+      }
+      if (cot.ofertas.length === 1) {
+        // Alterna desmarcar/marcar quando há apenas 1 produto
+        setCotacoesManuais(
+          salvarCotacaoManual({
+            ...cot,
+            ofertaSelecionadaId: null,
+          })
+        );
+        return;
+      }
+      const idx = cot.ofertas.findIndex((o) => o.id === cot.ofertaSelecionadaId);
+      const proxima = cot.ofertas[(idx + 1) % cot.ofertas.length];
+      setCotacoesManuais(marcarProdutoVencedorCotacao(disputaId, proxima.id));
+    },
+    [cotacoesManuais]
+  );
+
+  const handleAplicarAlvosCotacaoCalendario = useCallback(
+    (disputaId: string, valores: { nossoValorAlvo: number; valorMinimoPiso: number }) => {
+      if (onExternalApplyCotacaoTargets) {
+        onExternalApplyCotacaoTargets(disputaId, valores);
+        return;
+      }
+      const alvo = disputas.find((r) => r.id === disputaId);
+      if (!alvo) return;
+      const atualizada: DisputaRow = {
+        ...alvo,
+        nossoValorAlvo: valores.nossoValorAlvo,
+        valorMinimoPiso: valores.valorMinimoPiso,
+      };
+      setDisputas((prev) => {
+        const nova = prev.map((r) => (r.id === disputaId ? atualizada : r));
+        localStorage.setItem("aip_disputas_sheet", JSON.stringify(nova));
+        return nova;
+      });
+      void saveDisputaToSupabase(atualizada).catch(() => {});
+      window.dispatchEvent(new Event("aip_sync_disputas"));
+    },
+    [disputas, onExternalApplyCotacaoTargets]
+  );
 
   const abrirKitDaDisputa = useCallback((row: DisputaRow) => {
     const salvo = buscarKitPrePreparado([
@@ -684,6 +777,7 @@ export default function CalendarTab({
     setExcluindoDisputa(true);
 
     marcarDisputaExcluida(row.id);
+    setCotacoesManuais(removerCotacaoManual(row.id));
     setDisputas((prev) => {
       const nova = prev.filter((r) => r.id !== row.id);
       localStorage.setItem("aip_disputas_sheet", JSON.stringify(nova));
@@ -847,6 +941,59 @@ export default function CalendarTab({
                       </>
                     )}
                   </button>
+                  {(() => {
+                    const cot = cotacoesManuais[row.id];
+                    const resumo = cot?.ofertas?.length
+                      ? calcularResumoCotacaoManual(cot, row.valorEstimadoItem)
+                      : null;
+                    return (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className={`h-7 gap-1 whitespace-nowrap px-2 text-[11px] font-semibold ${
+                            resumo
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                              : "border-border text-foreground hover:border-primary/40"
+                          }`}
+                          onClick={() => setDisputaCotacaoAtiva(row)}
+                          title={
+                            resumo
+                              ? `Abrir cotação manual (${resumo.totalOfertas} ${
+                                  resumo.totalOfertas === 1 ? "produto" : "produtos"
+                                })`
+                              : "Criar cotação manual para esta disputa"
+                          }
+                        >
+                          <Calculator className="h-3 w-3 shrink-0" />
+                          <span>{resumo ? `Cotação (${resumo.totalOfertas})` : "Cotação"}</span>
+                        </Button>
+                        {resumo && (
+                          <button
+                            type="button"
+                            aria-pressed={resumo.vencedorExplicitamenteMarcado}
+                            onClick={() => handleAlternarVencedorRapido(row.id)}
+                            title={
+                              resumo.vencedorExplicitamenteMarcado
+                                ? `Vencedor: ${resumo.ofertaPrincipal?.produto || ""} — clique para alternar`
+                                : "Marcar produto vencedor desta cotação"
+                            }
+                            className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-semibold transition ${
+                              resumo.vencedorExplicitamenteMarcado
+                                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                : "border-border bg-muted/60 text-muted-foreground hover:border-emerald-500/50 hover:text-foreground"
+                            }`}
+                          >
+                            <Trophy className="h-3 w-3 shrink-0" />
+                            <span>
+                              {resumo.vencedorExplicitamenteMarcado ? "Vencedor" : "Marcar vencedor"}
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
                   {onVerDossie && (
                     <Button
                       type="button"
@@ -1113,6 +1260,104 @@ export default function CalendarTab({
                       </span>
                     )}
                   </div>
+                  {(() => {
+                    const cot = cotacoesManuais[row.id];
+                    const resumo = cot?.ofertas?.length
+                      ? calcularResumoCotacaoManual(cot, row.valorEstimadoItem)
+                      : null;
+                    return (
+                      <div
+                        className="mt-1 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDisputaCotacaoAtiva(row);
+                          }}
+                          title={
+                            resumo
+                              ? `Abrir cotação manual (${resumo.totalOfertas} ${
+                                  resumo.totalOfertas === 1 ? "produto" : "produtos"
+                                })`
+                              : "Criar cotação manual para esta disputa"
+                          }
+                          className={`inline-flex h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold transition ${
+                            resumo
+                              ? "border-border bg-muted/40 text-foreground hover:border-primary/40"
+                              : "border-dashed border-border bg-transparent text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                          }`}
+                        >
+                          <Calculator className="h-2.5 w-2.5 shrink-0" />
+                          <span>{resumo ? `Cotação (${resumo.totalOfertas})` : "Cotação"}</span>
+                        </button>
+
+                        {resumo && cot && cot.ofertas.length === 1 && (
+                          <button
+                            type="button"
+                            aria-pressed={resumo.vencedorExplicitamenteMarcado}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleAlternarVencedorRapido(row.id);
+                            }}
+                            title={
+                              resumo.vencedorExplicitamenteMarcado
+                                ? `Vencedor: ${resumo.ofertaPrincipal?.produto || ""} — clique para desmarcar`
+                                : "Marcar este produto como vencedor"
+                            }
+                            className={`inline-flex h-6 min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold transition ${
+                              resumo.vencedorExplicitamenteMarcado
+                                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                : "border-border bg-background text-muted-foreground hover:border-emerald-500/50 hover:text-foreground"
+                            }`}
+                          >
+                            <Trophy className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">
+                              {resumo.vencedorExplicitamenteMarcado ? "Vencedor" : "Marcar vencedor"}
+                            </span>
+                          </button>
+                        )}
+
+                        {resumo && cot && cot.ofertas.length > 1 && (
+                          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-border bg-background px-1.5 py-0.5">
+                            <Trophy
+                              className={`h-2.5 w-2.5 shrink-0 ${
+                                resumo.vencedorExplicitamenteMarcado
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : "text-muted-foreground"
+                              }`}
+                            />
+                            <select
+                              aria-label={`Selecionar produto vencedor de ${row.orgao || "disputa"}`}
+                              value={cot.ofertaSelecionadaId || ""}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                if (e.target.value) {
+                                  handleMarcarVencedorCotacao(row.id, e.target.value);
+                                }
+                              }}
+                              className="min-w-0 flex-1 cursor-pointer truncate bg-transparent text-[10px] font-semibold text-foreground focus:outline-none"
+                            >
+                              <option value="" className="bg-popover text-popover-foreground">
+                                Marcar vencedor...
+                              </option>
+                              {cot.ofertas.map((of) => (
+                                <option
+                                  key={of.id}
+                                  value={of.id}
+                                  className="bg-popover text-popover-foreground"
+                                >
+                                  {of.produto} ({formatBRL(of.precoUnitario)})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
             </div>
@@ -1277,7 +1522,128 @@ export default function CalendarTab({
                   </a>
                 )}
 
+                {(() => {
+                  const cot = cotacoesManuais[row.id];
+                  if (!cot || cot.ofertas.length === 0) return null;
+                  const resumo = calcularResumoCotacaoManual(cot, row.valorEstimadoItem);
+                  return (
+                    <div className="space-y-2 rounded-lg border border-border/80 bg-muted/25 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          {resumo.ofertaPrincipal?.imagemUrl && (
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/60 bg-white p-0.5">
+                              <img
+                                src={resumo.ofertaPrincipal.imagemUrl}
+                                alt={resumo.ofertaPrincipal.produto}
+                                referrerPolicy="no-referrer"
+                                className="max-h-full max-w-full object-contain"
+                              />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                              <Trophy
+                                className={`h-3 w-3 shrink-0 ${
+                                  resumo.vencedorExplicitamenteMarcado
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : "text-muted-foreground"
+                                }`}
+                              />
+                              <span>
+                                {resumo.vencedorExplicitamenteMarcado
+                                  ? "Produto Vencedor"
+                                  : `Cotação (${resumo.totalOfertas} ${
+                                      resumo.totalOfertas === 1 ? "produto" : "produtos"
+                                    })`}
+                              </span>
+                            </p>
+                            <p className="truncate text-xs font-semibold text-foreground">
+                              {resumo.ofertaPrincipal?.produto || "Produto cotado"}
+                              {resumo.ofertaPrincipal?.fornecedor
+                                ? ` · ${resumo.ofertaPrincipal.fornecedor}`
+                                : ""}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right font-mono tabular-nums">
+                          <p className="text-xs font-bold text-foreground">
+                            {formatBRL(resumo.custoTotalOperacao)}
+                          </p>
+                          {resumo.receitaReferencia > 0 && (
+                            <p
+                              className={`text-[10px] font-semibold ${
+                                resumo.statusMargem === "saudavel"
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : resumo.statusMargem === "atencao"
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-rose-600 dark:text-rose-400"
+                              }`}
+                            >
+                              {resumo.lucroLiquido >= 0 ? "+" : ""}
+                              {formatBRL(resumo.lucroLiquido)} (
+                              {resumo.margemLiquidaPercentual.toFixed(1)}%)
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Botões acionáveis para marcar o produto vencedor direto do card do Calendário */}
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+                        {cot.ofertas.map((of) => {
+                          const ehVencedor = cot.ofertaSelecionadaId === of.id;
+                          const mOf = calcularMetricasOfertaExcel(of, cot, row.valorEstimadoItem);
+                          return (
+                            <button
+                              key={of.id}
+                              type="button"
+                              aria-pressed={ehVencedor}
+                              onClick={() => handleMarcarVencedorCotacao(row.id, of.id)}
+                              title={`Marcar "${of.produto}" (${formatBRL(mOf.custoTotal)}) como vencedor`}
+                              className={`inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-medium transition ${
+                                ehVencedor
+                                  ? "border-emerald-500/60 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                                  : "border-border bg-background text-muted-foreground hover:border-emerald-500/40 hover:text-foreground"
+                              }`}
+                            >
+                              <Trophy className="h-3 w-3 shrink-0" />
+                              <span className="max-w-[160px] truncate">{of.produto}</span>
+                              <span className="font-mono text-[10px] tabular-nums opacity-80">
+                                {formatBRL(of.precoUnitario)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border pt-2">
+                  {(() => {
+                    const cot = cotacoesManuais[row.id];
+                    const qtdCot = cot?.ofertas?.length || 0;
+                    return (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className={`h-7 gap-1 whitespace-nowrap px-2 text-[11px] font-semibold ${
+                          qtdCot > 0
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                            : "border-border text-foreground hover:border-primary/40"
+                        }`}
+                        onClick={() => setDisputaCotacaoAtiva(row)}
+                        title={
+                          qtdCot > 0
+                            ? "Abrir e comparar cotações manuais desta disputa"
+                            : "Criar cotação manual com links de marketplaces"
+                        }
+                      >
+                        <Calculator className="h-3 w-3 shrink-0" />
+                        <span>{qtdCot > 0 ? `Cotação (${qtdCot})` : "Cotação"}</span>
+                      </Button>
+                    );
+                  })()}
                   {(ehDisputaAnalisadaPorIA(row) ||
                     Boolean(
                       buscarKitPrePreparado([
@@ -1634,6 +2000,20 @@ export default function CalendarTab({
           if (!open) setKitModalAberto(null);
         }}
         onKitUpdated={(kitAtualizado) => setKitModalAberto(kitAtualizado)}
+      />
+
+      <DisputaManualQuoteModal
+        open={Boolean(disputaCotacaoAtiva)}
+        onOpenChange={(open) => {
+          if (!open) setDisputaCotacaoAtiva(null);
+        }}
+        disputa={disputaCotacaoAtiva}
+        cotacaoInicial={
+          disputaCotacaoAtiva ? cotacoesManuais[disputaCotacaoAtiva.id] || null : null
+        }
+        onSave={handleSalvarCotacaoManual}
+        onDeleteCotacao={handleRemoverCotacaoManual}
+        onApplyTargetsToDisputa={handleAplicarAlvosCotacaoCalendario}
       />
     </div>
   );

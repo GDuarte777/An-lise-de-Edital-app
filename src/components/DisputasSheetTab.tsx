@@ -4,7 +4,7 @@ import {
   Table, Plus, Download, Copy, Trash2, Edit2, Search, Filter, Sparkles,
   CheckCircle, Calendar, CalendarCheck, CalendarX, FileSpreadsheet, ArrowUpDown,
   Upload, History, LayoutGrid, Layers, FileText, Check, AlertCircle, RefreshCw, X, ExternalLink, Database,
-  Kanban, Palette, GripVertical, Pencil, MoreHorizontal, MessageSquarePlus
+  Kanban, Palette, GripVertical, Pencil, MoreHorizontal, MessageSquarePlus, Calculator, Trophy
 } from "lucide-react";
 import { DisputaRow, DisputaStatus, DisputaStatusType, EditalAnalysis } from "../types";
 import { apiFetch, prepareAttachmentForServer, formatAiError, readJsonResponse } from "../utils/aiClientHelper";
@@ -27,6 +27,15 @@ import {
 } from "../utils/disputaSync";
 import DisputaDateTag from "./DisputaDateTag";
 import CalendarTab from "./CalendarTab";
+import DisputaManualQuoteModal from "./DisputaManualQuoteModal";
+import {
+  COTACOES_MANUAIS_EVENT,
+  type CotacaoManualDisputa,
+  calcularResumoCotacaoManual,
+  carregarTodasCotacoesManuais,
+  removerCotacaoManual,
+  salvarCotacaoManual,
+} from "../utils/cotacaoManualDisputa";
 import {
   fetchDisputasFromSupabase,
   fetchDisputasComStatus,
@@ -843,6 +852,12 @@ export default function DisputasSheetTab({
   const [rowToDelete, setRowToDelete] = useState<DisputaRow | null>(null);
   const [showSqlSetupModal, setShowSqlSetupModal] = useState(false);
 
+  // Cotações manuais vinculadas por disputaId
+  const [cotacoesManuais, setCotacoesManuais] = useState<Record<string, CotacaoManualDisputa>>(
+    () => carregarTodasCotacoesManuais()
+  );
+  const [disputaCotacaoAtiva, setDisputaCotacaoAtiva] = useState<DisputaRow | null>(null);
+
   // Gerenciador de status (disponível em todos os modos) e exclusão de status em uso
   const [showStatusManager, setShowStatusManager] = useState(false);
   const [statusToDelete, setStatusToDelete] = useState<DisputaStatusType | null>(null);
@@ -882,6 +897,16 @@ export default function DisputasSheetTab({
   useEffect(() => {
     localStorage.setItem("aip_disputas_view_mode", viewMode);
   }, [viewMode]);
+
+  useEffect(() => {
+    const syncCotacoes = () => setCotacoesManuais(carregarTodasCotacoesManuais());
+    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
+    window.addEventListener("storage", syncCotacoes);
+    return () => {
+      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
+      window.removeEventListener("storage", syncCotacoes);
+    };
+  }, []);
 
   // Load history from localStorage & props
   useEffect(() => {
@@ -1152,6 +1177,7 @@ export default function DisputasSheetTab({
     const strId = String(id || "").trim();
     if (!strId) return;
     marcarDisputaExcluida(strId);
+    setCotacoesManuais(removerCotacaoManual(strId));
     setDisputas(prev => {
       const next = prev.filter(r => r.id !== strId);
       localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
@@ -1164,6 +1190,43 @@ export default function DisputasSheetTab({
     }
     window.dispatchEvent(new Event("aip_sync_disputas"));
   }, []);
+
+  const handleSalvarCotacaoManual = useCallback((cotacao: CotacaoManualDisputa) => {
+    setCotacoesManuais(salvarCotacaoManual(cotacao));
+    showToast("Cotação manual salva com sucesso.");
+  }, []);
+
+  const handleRemoverCotacaoManual = useCallback((disputaId: string) => {
+    setCotacoesManuais(removerCotacaoManual(disputaId));
+    showToast("Cotação manual removida.", "info");
+  }, []);
+
+  const handleAplicarAlvosCotacaoNaDisputa = useCallback(
+    (disputaId: string, valores: { nossoValorAlvo: number; valorMinimoPiso: number }) => {
+      marcarDisputaPendenteSync(disputaId);
+      setDisputas((prev) => {
+        const next = prev.map((r) => {
+          if (r.id !== disputaId) return r;
+          const updated: DisputaRow = {
+            ...r,
+            nossoValorAlvo: valores.nossoValorAlvo,
+            valorMinimoPiso: valores.valorMinimoPiso,
+          };
+          saveDisputaToSupabase(updated)
+            .then((res) => {
+              if (res?.success) limparDisputaPendenteSync(disputaId);
+            })
+            .catch((e) => console.warn("Erro ao aplicar alvo/piso no Supabase:", e));
+          return updated;
+        });
+        localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
+        return next;
+      });
+      window.dispatchEvent(new Event("aip_sync_disputas"));
+      showToast("Nosso Alvo e Preço Piso atualizados no card.");
+    },
+    []
+  );
 
   const confirmDeleteRow = async () => {
     if (!rowToDelete) return;
@@ -1764,6 +1827,28 @@ export default function DisputasSheetTab({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setDisputaCotacaoAtiva(row)}
+                    title={
+                      cotacoesManuais[row.id]?.ofertas?.length
+                        ? "Visualizar ou editar a cotação manual desta disputa"
+                        : "Criar cotação manual com links, preços e impostos"
+                    }
+                    className={cn(
+                      "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition whitespace-nowrap",
+                      cotacoesManuais[row.id]?.ofertas?.length
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                        : "border-border bg-card text-foreground hover:border-primary/40 hover:text-primary"
+                    )}
+                  >
+                    <Calculator className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {cotacoesManuais[row.id]?.ofertas?.length
+                        ? `Cotação (${cotacoesManuais[row.id].ofertas.length})`
+                        : "Cotação"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleVerDossie(row)}
                     title={
                       disputasComDossie.has(row.id)
@@ -1882,6 +1967,77 @@ export default function DisputasSheetTab({
                     </p>
                   </SheetField>
                 </div>
+
+                {/* Resumo discreto da Cotação Manual (exibido somente quando já cadastrada) */}
+                {(() => {
+                  const cot = cotacoesManuais[row.id];
+                  if (!cot || !cot.ofertas.length) return null;
+                  const resumo = calcularResumoCotacaoManual(cot, row.valorEstimadoItem);
+                  const corLucro =
+                    resumo.statusMargem === "saudavel"
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : resumo.statusMargem === "atencao"
+                        ? "text-amber-600 dark:text-amber-400"
+                        : resumo.statusMargem === "prejuizo"
+                          ? "text-destructive"
+                          : "text-muted-foreground";
+
+                  return (
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-border/60 pt-2 text-[11.5px] sm:pl-7">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted-foreground">
+                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                          {resumo.vencedorExplicitamenteMarcado && (
+                            <Trophy className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          )}
+                          <span>
+                            {resumo.vencedorExplicitamenteMarcado ? "Vencedor: " : "Cotação: "}
+                            {resumo.ofertaPrincipal?.produto || resumo.ofertaPrincipal?.fornecedor || "Manual"}
+                          </span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          Custo {formatBRL(resumo.custoTotalOperacao)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          Imposto {formatBRL(resumo.valorImpostoTotal)}
+                        </span>
+                        {resumo.receitaReferencia > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className={cn("font-mono font-semibold tabular-nums", corLucro)}>
+                              Lucro {resumo.lucroLiquido >= 0 ? "+" : ""}
+                              {formatBRL(resumo.lucroLiquido)} (
+                              {resumo.margemLiquidaPercentual >= 0 ? "+" : ""}
+                              {resumo.margemLiquidaPercentual.toFixed(1).replace(".", ",")}%)
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        {resumo.ofertaPrincipal?.link && (
+                          <a
+                            href={resumo.ofertaPrincipal.link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-primary hover:underline whitespace-nowrap"
+                          >
+                            <span>Abrir produto</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDisputaCotacaoAtiva(row)}
+                          className="cursor-pointer text-muted-foreground hover:text-foreground hover:underline whitespace-nowrap"
+                        >
+                          Detalhes
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </Card>
             ))
           )}
@@ -2081,6 +2237,82 @@ export default function DisputasSheetTab({
                             </button>
                           </div>
                         </div>
+                        {/* Botão minimalista de Cotação Manual no card Kanban */}
+                        {(() => {
+                          const cot = cotacoesManuais[row.id];
+                          const resumo = cot?.ofertas?.length
+                            ? calcularResumoCotacaoManual(cot, row.valorEstimadoItem)
+                            : null;
+                          const corMargem =
+                            resumo?.statusMargem === "saudavel"
+                              ? "text-emerald-600 dark:text-emerald-400"
+                              : resumo?.statusMargem === "atencao"
+                                ? "text-amber-600 dark:text-amber-400"
+                                : resumo?.statusMargem === "prejuizo"
+                                  ? "text-destructive"
+                                  : "text-muted-foreground";
+
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDisputaCotacaoAtiva(row);
+                              }}
+                              title={
+                                resumo
+                                  ? `${
+                                      resumo.vencedorExplicitamenteMarcado
+                                        ? `Vencedor: ${resumo.ofertaPrincipal?.produto || ""} · `
+                                        : ""
+                                    }Custo total ${formatBRL(resumo.custoTotalOperacao)}${
+                                      resumo.receitaReferencia > 0
+                                        ? ` · Lucro ${formatBRL(resumo.lucroLiquido)}`
+                                        : ""
+                                    }`
+                                  : "Criar cotação manual para esta disputa"
+                              }
+                              className={cn(
+                                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10.5px] transition",
+                                resumo?.vencedorExplicitamenteMarcado
+                                  ? "border-emerald-500/45 bg-emerald-500/10 text-foreground hover:border-emerald-500/70"
+                                  : resumo
+                                  ? "border-border bg-muted/35 text-foreground hover:border-primary/40"
+                                  : "border-dashed border-border bg-transparent text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                              )}
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-1 font-medium whitespace-nowrap">
+                                {resumo?.vencedorExplicitamenteMarcado ? (
+                                  <Trophy className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                ) : (
+                                  <Calculator className="h-3 w-3 shrink-0 text-muted-foreground" />
+                                )}
+                                <span className="truncate">
+                                  {resumo
+                                    ? `Cotação (${resumo.totalOfertas})`
+                                    : "Criar cotação"}
+                                </span>
+                              </span>
+                              {resumo && (
+                                <span
+                                  className={cn(
+                                    "shrink-0 font-mono text-[10px] font-semibold tabular-nums",
+                                    resumo.receitaReferencia > 0
+                                      ? corMargem
+                                      : "text-muted-foreground"
+                                  )}
+                                >
+                                  {resumo.receitaReferencia > 0
+                                    ? `${resumo.margemLiquidaPercentual >= 0 ? "+" : ""}${resumo.margemLiquidaPercentual
+                                        .toFixed(1)
+                                        .replace(".", ",")}%`
+                                    : formatBRL(resumo.custoTotalOperacao)}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })()}
+
                         <div className="flex items-center gap-1.5 border-t border-border/60 pt-1.5">
                           <button
                             type="button"
@@ -2166,6 +2398,7 @@ export default function DisputasSheetTab({
           onExternalDeleteDisputa={executarExclusaoDisputa}
           onVerDossie={handleVerDossie}
           disputasComDossie={disputasComDossie}
+          onExternalApplyCotacaoTargets={handleAplicarAlvosCotacaoNaDisputa}
         />
       )}
 
@@ -2772,6 +3005,21 @@ export default function DisputasSheetTab({
           </div>
         </div>
       )}
+
+      {/* Popup minimalista de Cotação Manual por Disputa */}
+      <DisputaManualQuoteModal
+        open={Boolean(disputaCotacaoAtiva)}
+        onOpenChange={(open) => {
+          if (!open) setDisputaCotacaoAtiva(null);
+        }}
+        disputa={disputaCotacaoAtiva}
+        cotacaoInicial={
+          disputaCotacaoAtiva ? cotacoesManuais[disputaCotacaoAtiva.id] || null : null
+        }
+        onSave={handleSalvarCotacaoManual}
+        onDeleteCotacao={handleRemoverCotacaoManual}
+        onApplyTargetsToDisputa={handleAplicarAlvosCotacaoNaDisputa}
+      />
 
     </div>
   );
