@@ -8,6 +8,7 @@ import { render, screen, cleanup, fireEvent, within, waitFor } from "@testing-li
 const banco = vi.hoisted(() => ({
   linhas: [] as any[],
   tipos: [] as any[],
+  cotacoesRows: [] as any[],
   ok: true,
   salvas: [] as any[],
   excluidas: [] as string[],
@@ -37,6 +38,20 @@ vi.mock("../utils/supabaseClient", () => ({
   desmarcarDisputaForaDoCalendario: vi.fn(),
   fetchAnalisesFromSupabase: vi.fn(async () => []),
   fetchEditaisFromSupabase: vi.fn(async () => ({ ok: true, rows: [] })),
+  fetchCotacoesManuaisFromSupabase: vi.fn(async () => ({
+    ok: true,
+    rows: banco.cotacoesRows,
+    userId: "user-test-1",
+    userEmail: "teste@horasis.com.br",
+    userName: "Teste",
+  })),
+  saveCotacaoManualToSupabase: vi.fn(async () => ({ ok: true })),
+  deleteCotacaoManualFromSupabase: vi.fn(async () => ({ ok: true })),
+  getActiveUserIdentity: vi.fn(async () => ({
+    id: "user-test-1",
+    email: "teste@horasis.com.br",
+    name: "Teste",
+  })),
   generateUUID: vi.fn(() => "11111111-2222-3333-4444-555555555555"),
 }));
 
@@ -52,6 +67,7 @@ beforeEach(() => {
   localStorage.clear();
   banco.linhas = [];
   banco.tipos = [{ id: "s1", label: "Agendada", color: "#3b82f6", position: 0 }];
+  banco.cotacoesRows = [];
   banco.ok = true;
   banco.salvas = [];
   banco.excluidas = [];
@@ -377,6 +393,55 @@ describe("CalendarTab — disputa existente", () => {
     // Clicar novamente desmarca e volta para Não Verificado
     fireEvent.click(btnVerificado);
     expect(await within(diaDialogo).findByRole("button", { name: /^Não Verificado$/i })).toBeDefined();
+  });
+
+  it("exibe o contador 'Cotação (3)' sincronizado do servidor mesmo em navegador/aparelho limpo", async () => {
+    localStorage.clear();
+    banco.linhas = [
+      {
+        ...existente,
+        id: "disp-cot-servidor",
+        orgao: "Prefeitura Multi-Dispositivo",
+      },
+    ];
+    banco.cotacoesRows = [
+      {
+        disputaId: "disp-cot-servidor",
+        dados: {
+          disputaId: "disp-cot-servidor",
+          ofertaSelecionadaId: null,
+          valorVendaReferencia: 0,
+          modoImposto: "valor",
+          impostoValorTotal: 0,
+          impostoPercentual: 0,
+          custosExtras: 0,
+          margemMinimaAlvo: 0,
+          atualizadoEm: "2026-05-20T12:00:00.000Z",
+          ofertas: [
+            { id: "o1", produto: "Item 1", fornecedor: "L1", link: "", precoUnitario: 490, quantidade: 1, frete: 0 },
+            { id: "o2", produto: "Item 2", fornecedor: "L2", link: "", precoUnitario: 1198.8, quantidade: 2, frete: 0 },
+            { id: "o3", produto: "Item 3", fornecedor: "L3", link: "", precoUnitario: 689.9, quantidade: 2, frete: 0 },
+          ],
+        },
+        totalItens: 3,
+        totalOfertas: 3,
+        custoTotalConfirmado: 4267.4,
+        valorEstimadoTotal: 0,
+        updatedByEmail: "conta@horasis.com.br",
+        updatedByName: "Conta",
+        createdAt: "2026-05-20T12:00:00.000Z",
+        updatedAt: "2026-05-20T12:00:00.000Z",
+      },
+    ];
+
+    render(<CalendarTab />);
+    fireEvent.click(await screen.findByTitle(/Ver disputas deste dia/i));
+    const diaDialogo = await screen.findByRole("dialog");
+
+    expect(
+      await within(diaDialogo).findByRole("button", { name: /Cotação \(3\)/i })
+    ).toBeDefined();
+    expect(within(diaDialogo).getByText(/4\.267,40/)).toBeDefined();
   });
 });
 

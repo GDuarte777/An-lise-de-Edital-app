@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  decodificarEntidadesHtml,
   limparUrlMarketplace,
   extrairAsinAmazon,
   inferirTituloDoSlugUrl,
@@ -98,5 +99,13 @@ describe("marketplaceLinkExtractor (sem IA)", () => {
     await expect(validarUrlPublicaMarketplace("http://localhost:3000/")).rejects.toThrow();
     await expect(validarUrlPublicaMarketplace("http://169.254.169.254/latest/meta-data")).rejects.toThrow();
     await expect(validarUrlPublicaMarketplace("https://www.kabum.com.br:8080/produto/1")).rejects.toThrow();
+  });
+
+  it("preserva espaços e acentos em português ao decodificar títulos HTML/JSON", () => {
+    expect(
+      decodificarEntidadesHtml(
+        "Cadeira&nbsp;Ergon&ocirc;mica Girat&oacute;ria\u00a0c/ Regula\\u00e7\\u00e3o &amp; Bra&ccedil;o 3D"
+      )
+    ).toBe("Cadeira Ergonômica Giratória c/ Regulação & Braço 3D");
   });
 });

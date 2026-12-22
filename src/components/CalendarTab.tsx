@@ -61,7 +61,10 @@ import {
   carregarTodasCotacoesManuais,
   marcarProdutoVencedorCotacao,
   removerCotacaoManual,
+  removerCotacaoManualNoServidor,
   salvarCotacaoManual,
+  salvarCotacaoManualNoServidor,
+  sincronizarCotacoesManuaisComServidor,
 } from "../utils/cotacaoManualDisputa";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -218,21 +221,63 @@ export default function CalendarTab({
   const [disputaCotacaoAtiva, setDisputaCotacaoAtiva] = useState<DisputaRow | null>(null);
 
   useEffect(() => {
-    const syncCotacoes = () => setCotacoesManuais(carregarTodasCotacoesManuais());
-    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
-    window.addEventListener("storage", syncCotacoes);
+    const syncCotacoesLocais = () => setCotacoesManuais(carregarTodasCotacoesManuais());
+    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoesLocais);
+    window.addEventListener("storage", syncCotacoesLocais);
+
+    let ativo = true;
+    const syncCotacoesServidor = () => {
+      void sincronizarCotacoesManuaisComServidor()
+        .then((res) => {
+          if (ativo && res.ok) {
+            setCotacoesManuais(res.cotacoes);
+          }
+        })
+        .catch(() => {});
+    };
+    syncCotacoesServidor();
+    window.addEventListener("focus", syncCotacoesServidor);
+    window.addEventListener("aip_sync_disputas", syncCotacoesServidor);
+
+    const unsubscribeCotacoes = subscribeToSupabaseTable(
+      "cotacoes_manuais_disputas",
+      () => syncCotacoesServidor()
+    );
+
     return () => {
-      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
-      window.removeEventListener("storage", syncCotacoes);
+      ativo = false;
+      unsubscribeCotacoes();
+      window.removeEventListener("focus", syncCotacoesServidor);
+      window.removeEventListener("aip_sync_disputas", syncCotacoesServidor);
+      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoesLocais);
+      window.removeEventListener("storage", syncCotacoesLocais);
     };
   }, []);
 
-  const handleSalvarCotacaoManual = useCallback((cotacao: CotacaoManualDisputa) => {
-    setCotacoesManuais(salvarCotacaoManual(cotacao));
-  }, []);
+  const handleSalvarCotacaoManual = useCallback(
+    async (
+      cotacao: CotacaoManualDisputa,
+      cotacaoAnterior?: CotacaoManualDisputa | null
+    ) => {
+      const res = await salvarCotacaoManualNoServidor(cotacao, cotacaoAnterior);
+      if (res.ok && res.todas) {
+        setCotacoesManuais(res.todas);
+      }
+      return {
+        ok: res.ok,
+        error: res.error,
+        cotacaoSalva: res.cotacaoSalva,
+      };
+    },
+    []
+  );
 
-  const handleRemoverCotacaoManual = useCallback((disputaId: string) => {
-    setCotacoesManuais(removerCotacaoManual(disputaId));
+  const handleRemoverCotacaoManual = useCallback(async (disputaId: string) => {
+    const res = await removerCotacaoManualNoServidor(disputaId);
+    if (res.ok && res.todas) {
+      setCotacoesManuais(res.todas);
+    }
+    return { ok: res.ok, error: res.error };
   }, []);
 
   const handleMarcarVencedorCotacao = useCallback((disputaId: string, ofertaId: string) => {
@@ -250,13 +295,9 @@ export default function CalendarTab({
         return;
       }
       if (cot.ofertas.length === 1) {
-        // Alterna desmarcar/marcar quando há apenas 1 produto
-        setCotacoesManuais(
-          salvarCotacaoManual({
-            ...cot,
-            ofertaSelecionadaId: null,
-          })
-        );
+        const atualizada = { ...cot, ofertaSelecionadaId: null };
+        setCotacoesManuais(salvarCotacaoManual(atualizada));
+        void salvarCotacaoManualNoServidor(atualizada, cot).catch(() => {});
         return;
       }
       const idx = cot.ofertas.findIndex((o) => o.id === cot.ofertaSelecionadaId);
@@ -778,6 +819,7 @@ export default function CalendarTab({
 
     marcarDisputaExcluida(row.id);
     setCotacoesManuais(removerCotacaoManual(row.id));
+    void removerCotacaoManualNoServidor(row.id).catch(() => {});
     setDisputas((prev) => {
       const nova = prev.filter((r) => r.id !== row.id);
       localStorage.setItem("aip_disputas_sheet", JSON.stringify(nova));
@@ -1567,7 +1609,11 @@ export default function CalendarTab({
                         </div>
                         <div className="shrink-0 text-right font-mono tabular-nums">
                           <p className="text-xs font-bold text-foreground">
-                            {formatBRL(resumo.custoTotalOperacao)}
+                            {resumo.totalItensConfirmados === 0 && resumo.totalItensSobConsulta > 0
+                              ? "Sob consulta"
+                              : resumo.totalItens > 1
+                                ? formatBRL(resumo.custoTotalConfirmadoGeral)
+                                : formatBRL(resumo.custoTotalOperacao)}
                           </p>
                           {resumo.receitaReferencia > 0 && (
                             <p
@@ -2011,6 +2057,19 @@ export default function CalendarTab({
         cotacaoInicial={
           disputaCotacaoAtiva ? cotacoesManuais[disputaCotacaoAtiva.id] || null : null
         }
+        itensEdital={
+          disputaCotacaoAtiva
+            ? encontrarEditalDaDisputa(disputaCotacaoAtiva, editalHistory)?.edital?.itensEdital || []
+            : []
+        }
+        empresaPadrao={(() => {
+          try {
+            const raw = localStorage.getItem("aip_company_data");
+            return raw ? JSON.parse(raw) : null;
+          } catch {
+            return null;
+          }
+        })()}
         onSave={handleSalvarCotacaoManual}
         onDeleteCotacao={handleRemoverCotacaoManual}
         onApplyTargetsToDisputa={handleAplicarAlvosCotacaoCalendario}

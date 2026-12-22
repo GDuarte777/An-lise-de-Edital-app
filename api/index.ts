@@ -2979,7 +2979,9 @@ function ehIpPrivadoOuReservado(ip: string): boolean {
 }
 
 async function validarUrlPublicaMarketplace(rawUrl: string): Promise<URL> {
-  const texto = String(rawUrl || "").trim();
+  const bruto = String(rawUrl || "").trim();
+  const matchUrlEmbutida = bruto.match(/https?:\/\/[^\s<>"']+/i);
+  const texto = matchUrlEmbutida ? matchUrlEmbutida[0].replace(/[),.;!?]+$/, "") : bruto;
   if (!texto || texto.length > 2048) {
     throw new Error("Informe um link válido de produto.");
   }
@@ -3030,22 +3032,44 @@ async function validarUrlPublicaMarketplace(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
+const HTML_NAMED_ENTITIES_PT: Record<string, string> = {
+  nbsp: " ", amp: "&", quot: '"', apos: "'", lt: "<", gt: ">",
+  ndash: "–", mdash: "—", ordm: "º", ordf: "ª", deg: "°",
+  aacute: "á", Aacute: "Á", agrave: "à", Agrave: "À", acirc: "â", Acirc: "Â",
+  atilde: "ã", Atilde: "Ã", eacute: "é", Eacute: "É", ecirc: "ê", Ecirc: "Ê",
+  iacute: "í", Iacute: "Í", oacute: "ó", Oacute: "Ó", ocirc: "ô", Ocirc: "Ô",
+  otilde: "õ", Otilde: "Õ", uacute: "ú", Uacute: "Ú", uuml: "ü", Uuml: "Ü",
+  ccedil: "ç", Ccedil: "Ç",
+};
+
 function decodificarEntidadesHtml(str: string): string {
   return String(str || "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 0x20 ? String.fromCharCode(code) : " ";
+    })
+    .replace(/&([a-zA-Z]+);/g, (full, name) => {
+      if (Object.prototype.hasOwnProperty.call(HTML_NAMED_ENTITIES_PT, name)) {
+        return HTML_NAMED_ENTITIES_PT[name];
+      }
+      const lower = name.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(HTML_NAMED_ENTITIES_PT, lower)) {
+        return HTML_NAMED_ENTITIES_PT[lower];
+      }
+      return full;
+    })
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number(dec);
+      if (code === 160) return " ";
       return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
     })
     .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
       const code = parseInt(hex, 16);
+      if (code === 0xa0) return " ";
       return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
     })
+    .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ")
+    .replace(/[\u200b-\u200d\ufeff]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -3319,13 +3343,14 @@ function coletarMetaTag(html: string, chaves: string[]): string {
   let match: RegExpExecArray | null;
   while ((match = metaRegex.exec(html)) !== null) {
     const tag = match[0];
-    const propMatch = tag.match(/\b(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
+    const propMatch = tag.match(/\b(?:property|name|itemprop)\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
     if (!propMatch) continue;
-    const chave = propMatch[1].trim().toLowerCase();
+    const chave = (propMatch[1] || propMatch[2] || "").trim().toLowerCase();
     if (!chaves.includes(chave)) continue;
-    const contentMatch = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i);
-    if (contentMatch && contentMatch[1].trim()) {
-      return decodificarEntidadesHtml(contentMatch[1]);
+    const contentMatch = tag.match(/\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const rawVal = contentMatch ? (contentMatch[1] ?? contentMatch[2] ?? "") : "";
+    if (rawVal.trim()) {
+      return decodificarEntidadesHtml(rawVal);
     }
   }
   return "";

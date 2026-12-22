@@ -34,7 +34,9 @@ import {
   calcularResumoCotacaoManual,
   carregarTodasCotacoesManuais,
   removerCotacaoManual,
-  salvarCotacaoManual,
+  removerCotacaoManualNoServidor,
+  salvarCotacaoManualNoServidor,
+  sincronizarCotacoesManuaisComServidor,
 } from "../utils/cotacaoManualDisputa";
 import {
   fetchDisputasFromSupabase,
@@ -899,12 +901,36 @@ export default function DisputasSheetTab({
   }, [viewMode]);
 
   useEffect(() => {
-    const syncCotacoes = () => setCotacoesManuais(carregarTodasCotacoesManuais());
-    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
-    window.addEventListener("storage", syncCotacoes);
+    const syncCotacoesLocais = () => setCotacoesManuais(carregarTodasCotacoesManuais());
+    window.addEventListener(COTACOES_MANUAIS_EVENT, syncCotacoesLocais);
+    window.addEventListener("storage", syncCotacoesLocais);
+
+    let ativo = true;
+    const syncCotacoesServidor = () => {
+      void sincronizarCotacoesManuaisComServidor()
+        .then((res) => {
+          if (ativo && res.ok) {
+            setCotacoesManuais(res.cotacoes);
+          }
+        })
+        .catch(() => {});
+    };
+    syncCotacoesServidor();
+    window.addEventListener("focus", syncCotacoesServidor);
+    window.addEventListener("aip_sync_disputas", syncCotacoesServidor);
+
+    const unsubscribeCotacoes = subscribeToSupabaseTable(
+      "cotacoes_manuais_disputas",
+      () => syncCotacoesServidor()
+    );
+
     return () => {
-      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoes);
-      window.removeEventListener("storage", syncCotacoes);
+      ativo = false;
+      unsubscribeCotacoes();
+      window.removeEventListener("focus", syncCotacoesServidor);
+      window.removeEventListener("aip_sync_disputas", syncCotacoesServidor);
+      window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoesLocais);
+      window.removeEventListener("storage", syncCotacoesLocais);
     };
   }, []);
 
@@ -1178,6 +1204,7 @@ export default function DisputasSheetTab({
     if (!strId) return;
     marcarDisputaExcluida(strId);
     setCotacoesManuais(removerCotacaoManual(strId));
+    void removerCotacaoManualNoServidor(strId).catch(() => {});
     setDisputas(prev => {
       const next = prev.filter(r => r.id !== strId);
       localStorage.setItem("aip_disputas_sheet", JSON.stringify(next));
@@ -1191,14 +1218,32 @@ export default function DisputasSheetTab({
     window.dispatchEvent(new Event("aip_sync_disputas"));
   }, []);
 
-  const handleSalvarCotacaoManual = useCallback((cotacao: CotacaoManualDisputa) => {
-    setCotacoesManuais(salvarCotacaoManual(cotacao));
-    showToast("Cotação manual salva com sucesso.");
-  }, []);
+  const handleSalvarCotacaoManual = useCallback(
+    async (
+      cotacao: CotacaoManualDisputa,
+      cotacaoAnterior?: CotacaoManualDisputa | null
+    ) => {
+      const res = await salvarCotacaoManualNoServidor(cotacao, cotacaoAnterior);
+      if (res.ok && res.todas) {
+        setCotacoesManuais(res.todas);
+        showToast("Cotação manual salva e sincronizada no servidor.");
+      }
+      return {
+        ok: res.ok,
+        error: res.error,
+        cotacaoSalva: res.cotacaoSalva,
+      };
+    },
+    []
+  );
 
-  const handleRemoverCotacaoManual = useCallback((disputaId: string) => {
-    setCotacoesManuais(removerCotacaoManual(disputaId));
-    showToast("Cotação manual removida.", "info");
+  const handleRemoverCotacaoManual = useCallback(async (disputaId: string) => {
+    const res = await removerCotacaoManualNoServidor(disputaId);
+    if (res.ok && res.todas) {
+      setCotacoesManuais(res.todas);
+      showToast("Cotação manual removida do servidor.", "info");
+    }
+    return { ok: res.ok, error: res.error };
   }, []);
 
   const handleAplicarAlvosCotacaoNaDisputa = useCallback(
@@ -3016,6 +3061,20 @@ export default function DisputasSheetTab({
         cotacaoInicial={
           disputaCotacaoAtiva ? cotacoesManuais[disputaCotacaoAtiva.id] || null : null
         }
+        itensEdital={
+          disputaCotacaoAtiva
+            ? encontrarEditalDaDisputa(disputaCotacaoAtiva, editalHistory, activeEdital)?.edital
+                ?.itensEdital || []
+            : []
+        }
+        empresaPadrao={(() => {
+          try {
+            const raw = localStorage.getItem("aip_company_data");
+            return raw ? JSON.parse(raw) : null;
+          } catch {
+            return null;
+          }
+        })()}
         onSave={handleSalvarCotacaoManual}
         onDeleteCotacao={handleRemoverCotacaoManual}
         onApplyTargetsToDisputa={handleAplicarAlvosCotacaoNaDisputa}

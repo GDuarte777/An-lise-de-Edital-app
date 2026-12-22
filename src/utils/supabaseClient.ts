@@ -2291,6 +2291,27 @@ create index if not exists notas_bloco_user_atualizada_idx
   on public.notas_bloco (user_id, atualizada_em desc);
 create index if not exists notas_bloco_pasta_idx on public.notas_bloco (user_id, pasta_id);
 
+-- 13c. Tabela de Cotações Manuais por Disputa (sincronizada entre dispositivos)
+create table if not exists public.cotacoes_manuais_disputas (
+  user_id text not null,
+  disputa_id text not null,
+  dados jsonb not null default '{}'::jsonb,
+  total_itens integer not null default 0,
+  total_ofertas integer not null default 0,
+  custo_total_confirmado numeric not null default 0,
+  valor_estimado_total numeric not null default 0,
+  updated_by_email text not null default '',
+  updated_by_name text not null default '',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  primary key (user_id, disputa_id)
+);
+
+create index if not exists cotacoes_manuais_disputas_user_updated_idx
+  on public.cotacoes_manuais_disputas (user_id, updated_at desc);
+create index if not exists cotacoes_manuais_disputas_disputa_idx
+  on public.cotacoes_manuais_disputas (disputa_id);
+
 -- 14. Habilitar RLS e Políticas Permissivas para Aplicação e Usuários
 alter table public.status_disputas_usuario enable row level security;
 alter table public.planilhas_disputas enable row level security;
@@ -2306,6 +2327,7 @@ alter table public.comparador_produtos enable row level security;
 alter table public.lancebot_config enable row level security;
 alter table public.pastas_notas enable row level security;
 alter table public.notas_bloco enable row level security;
+alter table public.cotacoes_manuais_disputas enable row level security;
 
 -- Políticas de Acesso
 -- ⚠️ Cada linha pertence a um usuário e só pode ser lida/escrita por ele.
@@ -2394,6 +2416,11 @@ create policy "Acesso proprio pastas_notas" on public.pastas_notas
 
 drop policy if exists "Acesso proprio notas_bloco" on public.notas_bloco;
 create policy "Acesso proprio notas_bloco" on public.notas_bloco
+  for all using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "Acesso proprio cotacoes_manuais_disputas" on public.cotacoes_manuais_disputas;
+create policy "Acesso proprio cotacoes_manuais_disputas" on public.cotacoes_manuais_disputas
   for all using (auth.uid()::text = user_id::text)
   with check (auth.uid()::text = user_id::text);
 `;
@@ -2829,5 +2856,324 @@ export async function deleteDisputaSalvaRadarFromSupabase(numeroControlePNCP: st
     return false;
   }
 }
+
+// 15. Cotações Manuais por Disputa (cotacoes_manuais_disputas)
+// Reutiliza o mesmo cliente Supabase e a mesma sessão autenticada de planilhas_disputas.
+export interface CotacaoManualSupabaseRow {
+  disputaId: string;
+  userId?: string;
+  dados: Record<string, any>;
+  totalItens: number;
+  totalOfertas: number;
+  custoTotalConfirmado: number;
+  valorEstimadoTotal: number;
+  updatedByEmail: string;
+  updatedByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActiveUserIdentity {
+  id: string;
+  email: string;
+  name: string;
+  isGuest?: boolean;
+}
+
+export async function getActiveUserIdentity(): Promise<ActiveUserIdentity | null> {
+  const guestId = getGuestUserId();
+  const client = getSupabaseClient();
+  if (!client) {
+    return { id: guestId, email: "", name: "Usuário", isGuest: true };
+  }
+
+  try {
+    const { data: sessionData } = await client.auth.getSession();
+    const sessionUser = sessionData?.session?.user;
+    if (sessionUser?.id) {
+      const email = String(sessionUser.email || "").trim();
+      const meta = (sessionUser.user_metadata || {}) as Record<string, any>;
+      const name = String(meta.full_name || meta.name || email.split("@")[0] || "Usuário").trim();
+      return { id: String(sessionUser.id), email, name, isGuest: false };
+    }
+  } catch {
+    // fallback para getActiveUser abaixo
+  }
+
+  try {
+    const user = await getActiveUser();
+    if (user?.id) {
+      const id = String(user.id);
+      const isGuest = id === guestId;
+      const email = String((user as any)?.email || "").trim();
+      const meta = ((user as any)?.user_metadata || {}) as Record<string, any>;
+      const name = String(meta.full_name || meta.name || email.split("@")[0] || "Usuário").trim();
+      return { id, email, name, isGuest };
+    }
+  } catch {
+    // fallback para guestId
+  }
+
+  return { id: guestId, email: "", name: "Usuário", isGuest: true };
+}
+
+function formatarErroTabelaCotacoes(error: any): { tableMissing: boolean; message: string } {
+  if (isTableMissingError(error)) {
+    return {
+      tableMissing: true,
+      message:
+        "Tabela public.cotacoes_manuais_disputas não encontrada no Supabase. Execute o SQL de criação da tabela no SQL Editor do Supabase e clique em Salvar novamente.",
+    };
+  }
+  const msg = String(error?.message || error || "Erro de comunicação com o Supabase.");
+  if (/row-level security|permission denied|42501/i.test(msg)) {
+    return {
+      tableMissing: false,
+      message:
+        "Permissão negada pelo Supabase (RLS). Verifique se você está logado na sua conta e se a política RLS da tabela public.cotacoes_manuais_disputas foi aplicada.",
+    };
+  }
+  return { tableMissing: false, message: msg };
+}
+
+export async function fetchCotacoesManuaisFromSupabase(): Promise<{
+  ok: boolean;
+  rows: CotacaoManualSupabaseRow[];
+  userId?: string;
+  userEmail?: string;
+  userName?: string;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, rows: [], error: "Supabase não configurado neste ambiente." };
+  }
+
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) {
+      return { ok: false, rows: [], error: "Usuário não autenticado para sincronizar cotações." };
+    }
+
+    const { data, error } = await client
+      .from("cotacoes_manuais_disputas")
+      .select(
+        "disputa_id, user_id, dados, total_itens, total_ofertas, custo_total_confirmado, valor_estimado_total, updated_by_email, updated_by_name, created_at, updated_at"
+      )
+      .eq("user_id", identity.id)
+      .order("updated_at", { ascending: false });
+
+    if (error) {
+      const info = formatarErroTabelaCotacoes(error);
+      if (info.tableMissing) {
+        markTableMissing("cotacoes_manuais_disputas");
+      }
+      return {
+        ok: false,
+        rows: [],
+        userId: identity.id,
+        userEmail: identity.email,
+        userName: identity.name,
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("cotacoes_manuais_disputas");
+
+    const rows: CotacaoManualSupabaseRow[] = (data || [])
+      .map((row: any) => {
+        const disputaId = String(row?.disputa_id || "").trim();
+        const dados = row?.dados && typeof row.dados === "object" ? row.dados : null;
+        if (!disputaId || !dados) return null;
+        return {
+          disputaId,
+          userId: String(row.user_id || identity.id),
+          dados,
+          totalItens: Number(row.total_itens) || 0,
+          totalOfertas: Number(row.total_ofertas) || 0,
+          custoTotalConfirmado: Number(row.custo_total_confirmado) || 0,
+          valorEstimadoTotal: Number(row.valor_estimado_total) || 0,
+          updatedByEmail: String(row.updated_by_email || ""),
+          updatedByName: String(row.updated_by_name || ""),
+          createdAt: String(row.created_at || ""),
+          updatedAt: String(row.updated_at || dados.atualizadoEm || new Date().toISOString()),
+        };
+      })
+      .filter(Boolean) as CotacaoManualSupabaseRow[];
+
+    return {
+      ok: true,
+      rows,
+      userId: identity.id,
+      userEmail: identity.email,
+      userName: identity.name,
+    };
+  } catch (err: any) {
+    const info = formatarErroTabelaCotacoes(err);
+    if (info.tableMissing) {
+      markTableMissing("cotacoes_manuais_disputas");
+    }
+    return {
+      ok: false,
+      rows: [],
+      tableMissing: info.tableMissing,
+      error: info.message,
+    };
+  }
+}
+
+export async function saveCotacaoManualToSupabase(
+  disputaId: string,
+  dados: Record<string, any>,
+  resumoMeta?: {
+    totalItens?: number;
+    totalOfertas?: number;
+    custoTotalConfirmado?: number;
+    valorEstimadoTotal?: number;
+  }
+): Promise<{
+  ok: boolean;
+  updatedAt?: string;
+  userId?: string;
+  userEmail?: string;
+  userName?: string;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      ok: false,
+      error: "Servidor Supabase não configurado. Não foi possível confirmar o salvamento.",
+    };
+  }
+  const cleanDisputaId = String(disputaId || "").trim();
+  if (!cleanDisputaId) {
+    return { ok: false, error: "Identificador da disputa ausente para salvar a cotação." };
+  }
+
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) {
+      return {
+        ok: false,
+        error: "Sessão expirada ou usuário não autenticado. Faça login novamente para salvar.",
+      };
+    }
+
+    const updatedAt = new Date().toISOString();
+    const record = {
+      user_id: identity.id,
+      disputa_id: cleanDisputaId,
+      dados: {
+        ...dados,
+        disputaId: cleanDisputaId,
+        atualizadoEm: updatedAt,
+        atualizadoPorEmail: identity.email,
+        atualizadoPorNome: identity.name,
+      },
+      total_itens: Math.max(0, Math.round(Number(resumoMeta?.totalItens) || 0)),
+      total_ofertas: Math.max(0, Math.round(Number(resumoMeta?.totalOfertas) || 0)),
+      custo_total_confirmado: Number(resumoMeta?.custoTotalConfirmado) || 0,
+      valor_estimado_total: Number(resumoMeta?.valorEstimadoTotal) || 0,
+      updated_by_email: identity.email,
+      updated_by_name: identity.name,
+      updated_at: updatedAt,
+    };
+
+    // Sempre tenta gravar no servidor mesmo que uma leitura anterior tenha marcado tabela ausente,
+    // permitindo que rodar o SQL no Supabase faça o botão Salvar funcionar sem precisar recarregar.
+    const { error } = await client
+      .from("cotacoes_manuais_disputas")
+      .upsert([record], { onConflict: "user_id,disputa_id" });
+
+    if (error) {
+      const info = formatarErroTabelaCotacoes(error);
+      if (info.tableMissing) {
+        markTableMissing("cotacoes_manuais_disputas");
+      }
+      return {
+        ok: false,
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("cotacoes_manuais_disputas");
+
+    return {
+      ok: true,
+      updatedAt,
+      userId: identity.id,
+      userEmail: identity.email,
+      userName: identity.name,
+    };
+  } catch (err: any) {
+    const info = formatarErroTabelaCotacoes(err);
+    if (info.tableMissing) {
+      markTableMissing("cotacoes_manuais_disputas");
+    }
+    return {
+      ok: false,
+      tableMissing: info.tableMissing,
+      error: info.message,
+    };
+  }
+}
+
+export async function deleteCotacaoManualFromSupabase(disputaId: string): Promise<{
+  ok: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { ok: false, error: "Supabase não configurado." };
+  }
+  const cleanDisputaId = String(disputaId || "").trim();
+  if (!cleanDisputaId) {
+    return { ok: true };
+  }
+
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) {
+      return { ok: false, error: "Usuário não autenticado." };
+    }
+    const { error } = await client
+      .from("cotacoes_manuais_disputas")
+      .delete()
+      .eq("user_id", identity.id)
+      .eq("disputa_id", cleanDisputaId);
+
+    if (error) {
+      const info = formatarErroTabelaCotacoes(error);
+      if (info.tableMissing) {
+        markTableMissing("cotacoes_manuais_disputas");
+      }
+      return {
+        ok: false,
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("cotacoes_manuais_disputas");
+    return { ok: true };
+  } catch (err: any) {
+    const info = formatarErroTabelaCotacoes(err);
+    if (info.tableMissing) {
+      markTableMissing("cotacoes_manuais_disputas");
+    }
+    return {
+      ok: false,
+      tableMissing: info.tableMissing,
+      error: info.message,
+    };
+  }
+}
+
 
 

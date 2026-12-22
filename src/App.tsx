@@ -384,6 +384,7 @@ export default function App() {
         localStorage.setItem("ai_gemini_model", normalizeClientGeminiModel(localStorage.getItem("ai_gemini_model")));
       }
       window.dispatchEvent(new Event("user-config-loaded"));
+      window.dispatchEvent(new Event("aip_sync_disputas"));
     } catch (e: any) {
       console.error("Erro ao carregar dados do usuário do Supabase:", e);
     }
@@ -464,6 +465,7 @@ export default function App() {
       localStorage.removeItem("aip_comprasnet_token");
       localStorage.removeItem("aip_comprasnet_cookie");
       localStorage.removeItem("aip_pricing_simulations");
+      localStorage.removeItem("aip_disputas_cotacoes_manuais_v1");
 
       // Reset state variables
       setCompanyData(DEFAULT_COMPANY_DATA);
