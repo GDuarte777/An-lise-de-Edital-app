@@ -140,6 +140,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("analyzer");
   const [radarMontado, setRadarMontado] = useState<boolean>(false);
   const [docsSubView, setDocsSubView] = useState<"certs" | "checklist">("certs");
+  const [companySyncError, setCompanySyncError] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeTab === "radar") {
@@ -395,9 +396,20 @@ export default function App() {
     if (companyData && companyData !== DEFAULT_COMPANY_DATA) {
       localStorage.setItem("aip_company_data", JSON.stringify(companyData));
       if (supabaseUser) {
-        saveCompanyDataToSupabase(companyData).catch((e) =>
-          console.warn("Erro ao salvar perfil corporativo no Supabase:", e)
-        );
+        saveCompanyDataToSupabase(companyData)
+          .then((res) => {
+            if (!res.success) {
+              setCompanySyncError(
+                res.message || "Não foi possível salvar os dados cadastrais da empresa no banco de dados Supabase."
+              );
+            } else {
+              setCompanySyncError(null);
+            }
+          })
+          .catch((e) => {
+            console.warn("Erro ao salvar perfil corporativo no Supabase:", e);
+            setCompanySyncError("Não foi possível salvar os dados cadastrais da empresa no banco de dados Supabase.");
+          });
       }
     }
   }, [companyData, supabaseUser]);
@@ -446,30 +458,54 @@ export default function App() {
     try {
       await signOutWithSupabase();
 
-      // Clear user-specific data from localStorage for complete multi-user privacy
-      localStorage.removeItem("aip_company_data");
-      localStorage.removeItem("aip_active_edital");
-      localStorage.removeItem("aip_certificates");
+      // Clear all user-specific work caches from localStorage for multi-user privacy
+      // (device UI preferences like theme, view mode and floating chat window size are intentionally preserved)
+      const userWorkStorageKeys = [
+        "aip_company_data",
+        "aip_active_edital",
+        "aip_certificates",
+        "aip_certificates_manually_ordered",
+        "aip_competitors_history",
+        "aip_chat_sessions",
+        "ai_active_provider",
+        "ai_gemini_key",
+        "ai_gemini_model",
+        "ai_openai_key",
+        "ai_openai_model",
+        "ai_anthropic_key",
+        "ai_anthropic_model",
+        "ai_deepseek_key",
+        "ai_deepseek_model",
+        "aip_comprasnet_token",
+        "aip_comprasnet_cookie",
+        "aip_pricing_simulations",
+        "aip_disputas_cotacoes_manuais_v1",
+        "aip_disputas_sheet",
+        "aip_disputas_status_types",
+        "aip_disputas_fora_calendario",
+        "aip_disputas_verificadas",
+        "aip_disputas_analisadas_ia",
+        "aip_disputas_riscos_armadilhas",
+        "aip_disputas_pendentes_sync",
+        "aip_disputas_removidas",
+        "aip_radar_disputas_salvas",
+        "aip_radar_salvos_pendentes",
+        "aip_radar_salvos_removidos",
+        "aip_radar_autopilot_config_v1",
+        "aip_radar_autopilot_results_v1",
+        "aip_autopilot_kits_v1",
+        "aip_custom_doc_templates_v1",
+        "aip_created_docs_drafts",
+        "aip_notas_pastas_v1",
+        "aip_notas_itens_v1",
+      ];
+      userWorkStorageKeys.forEach((k) => localStorage.removeItem(k));
       resetEditalHistory();
-      localStorage.removeItem("aip_competitors_history");
-      localStorage.removeItem("aip_chat_sessions");
-      localStorage.removeItem("ai_active_provider");
-      localStorage.removeItem("ai_gemini_key");
-      localStorage.removeItem("ai_gemini_model");
-      localStorage.removeItem("ai_openai_key");
-      localStorage.removeItem("ai_openai_model");
-      localStorage.removeItem("ai_anthropic_key");
-      localStorage.removeItem("ai_anthropic_model");
-      localStorage.removeItem("ai_deepseek_key");
-      localStorage.removeItem("ai_deepseek_model");
-      localStorage.removeItem("aip_comprasnet_token");
-      localStorage.removeItem("aip_comprasnet_cookie");
-      localStorage.removeItem("aip_pricing_simulations");
-      localStorage.removeItem("aip_disputas_cotacoes_manuais_v1");
 
       // Reset state variables
       setCompanyData(DEFAULT_COMPANY_DATA);
       setActiveEdital(null);
+      setCompanySyncError(null);
       setSupabaseUser(null);
     } catch (err: any) {
       console.error(err);
@@ -722,6 +758,21 @@ export default function App() {
         {/* Content Stage Area */}
         <main className="flex-1 p-4 md:p-6">
           <div className="max-w-7xl mx-auto space-y-6">
+            {companySyncError && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+              >
+                <span>{companySyncError}</span>
+                <button
+                  type="button"
+                  onClick={() => setCompanySyncError(null)}
+                  className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
             <div className="select-text w-full">
               <Suspense
                 fallback={

@@ -53,8 +53,12 @@ import {
   readJsonResponseSafe
 } from "../utils/aiClientHelper";
 import {
-  syncDocumentToSupabase,
+  saveDocumentToSupabase,
+  deleteDocumentFromSupabase,
   fetchDocumentosFromSupabase,
+  fetchModelosDocumentosFromSupabase,
+  saveModeloDocumentoToSupabase,
+  deleteModeloDocumentoFromSupabase,
   subscribeToSupabaseTable
 } from "../utils/supabaseClient";
 import confetti from "canvas-confetti";
@@ -1043,17 +1047,21 @@ export default function CreateDocTab({
   const [savedSuccess, setSavedSuccess] = useState<boolean>(false);
   const [emittedBanner, setEmittedBanner] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [docPersistenceError, setDocPersistenceError] = useState<string | null>(null);
 
   // Ref for the editable A4 paper sheet div
   const paperEditableRef = useRef<HTMLDivElement>(null);
   const a4SectionRef = useRef<HTMLDivElement>(null);
 
-  // Load saved drafts and analyzed editais on mount
+  // Load saved drafts, custom templates, and analyzed editais on mount
   useEffect(() => {
+    let ativo = true;
+    const MODELOS_MIGRADOS_KEY = "aip_custom_doc_templates_migrados_v1";
+
     async function loadDraftsFromSupabase() {
       try {
         const dbDocs = await fetchDocumentosFromSupabase();
-        if (dbDocs && dbDocs.length > 0) {
+        if (ativo && dbDocs && dbDocs.length > 0) {
           const formatted = dbDocs.map((d: any) => ({
             id: d.id,
             title: d.title || d.nome_documento || "Documento",
@@ -1070,17 +1078,102 @@ export default function CreateDocTab({
 
       try {
         const saved = localStorage.getItem("aip_created_docs_drafts");
-        if (saved) {
+        if (ativo && saved) {
           setDraftsList(JSON.parse(saved));
         }
       } catch {
         // ignore
       }
     }
-    loadDraftsFromSupabase();
+
+    async function loadCustomTemplatesFromSupabase() {
+      try {
+        const resp = await fetchModelosDocumentosFromSupabase();
+        if (!resp.ok) return;
+
+        const userId = String(resp.userId || "anon");
+        const remotos: DocumentTemplate[] = resp.rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          category: r.category,
+          description: r.description,
+          badgeText: r.badgeText || "Modelo Personalizado",
+          defaultMarkdown: r.defaultMarkdown,
+          isCustom: true,
+        }));
+
+        const porId = new Map<string, DocumentTemplate>();
+        for (const t of remotos) porId.set(t.id, t);
+
+        let marcadores: Record<string, string> = {};
+        try {
+          const rawM = localStorage.getItem(MODELOS_MIGRADOS_KEY);
+          const parsedM = rawM ? JSON.parse(rawM) : {};
+          if (parsedM && typeof parsedM === "object") marcadores = parsedM;
+        } catch {
+          marcadores = {};
+        }
+
+        // Migração automática 1x de modelos criados apenas no navegador sem duplicar
+        let locais: DocumentTemplate[] = [];
+        try {
+          const rawLoc = localStorage.getItem(CUSTOM_TEMPLATES_STORAGE_KEY);
+          const parsedLoc = rawLoc ? JSON.parse(rawLoc) : [];
+          if (Array.isArray(parsedLoc)) locais = parsedLoc;
+        } catch {
+          locais = [];
+        }
+
+        for (const loc of locais) {
+          if (!loc?.id || !loc?.title) continue;
+          const chave = `${userId}::${loc.id}`;
+          if (porId.has(loc.id)) {
+            if (!marcadores[chave]) marcadores[chave] = new Date().toISOString();
+            continue;
+          }
+          if (marcadores[chave]) continue;
+          const saved = await saveModeloDocumentoToSupabase({
+            id: loc.id,
+            title: loc.title,
+            category: loc.category || "declaracoes",
+            description: loc.description || "",
+            badgeText: loc.badgeText || "Modelo Personalizado",
+            defaultMarkdown: loc.defaultMarkdown || "",
+          });
+          if (saved.ok) {
+            marcadores[chave] = new Date().toISOString();
+            porId.set(loc.id, { ...loc, isCustom: true });
+          }
+        }
+
+        try {
+          localStorage.setItem(MODELOS_MIGRADOS_KEY, JSON.stringify(marcadores));
+        } catch {
+          // ignore
+        }
+
+        const listaFinal = Array.from(porId.values());
+        if (ativo) {
+          setCustomTemplates(listaFinal);
+        }
+        try {
+          localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(listaFinal));
+        } catch {
+          // ignore
+        }
+      } catch (e) {
+        console.warn("Falha ao sincronizar modelos personalizados com Supabase:", e);
+      }
+    }
+
+    void loadDraftsFromSupabase();
+    void loadCustomTemplatesFromSupabase();
 
     const unsubscribe = subscribeToSupabaseTable("documentos_sincronizados", () => {
-      loadDraftsFromSupabase();
+      void loadDraftsFromSupabase();
+    });
+    const unsubscribeTemplates = subscribeToSupabaseTable("modelos_documentos_usuario", () => {
+      void loadCustomTemplatesFromSupabase();
     });
 
     try {
@@ -1148,7 +1241,9 @@ export default function CreateDocTab({
     }
 
     return () => {
+      ativo = false;
       unsubscribe();
+      unsubscribeTemplates();
     };
   }, [activeEdital, editalHistory]);
 
@@ -1409,9 +1504,17 @@ export default function CreateDocTab({
     a4SectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  // Delete custom template
-  const handleDeleteCustomTemplate = (id: string, e: React.MouseEvent) => {
+  // Delete custom template (confirmado no Supabase)
+  const handleDeleteCustomTemplate = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    setDocPersistenceError(null);
+    const res = await deleteModeloDocumentoFromSupabase(id);
+    if (!res.ok) {
+      setDocPersistenceError(
+        res.error || "Não foi possível excluir o modelo personalizado no banco de dados Supabase."
+      );
+      return;
+    }
     const updated = customTemplates.filter(t => t.id !== id);
     setCustomTemplates(updated);
     localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(updated));
@@ -1506,9 +1609,25 @@ CPF: {CPF} | CNPJ: {CNPJ}
     };
 
     if (saveCustomToCatalog) {
-      const updatedCustom = [newTemplate, ...customTemplates];
-      setCustomTemplates(updatedCustom);
-      localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(updatedCustom));
+      setDocPersistenceError(null);
+      const saveRes = await saveModeloDocumentoToSupabase({
+        id: newTemplate.id,
+        title: newTemplate.title,
+        category: newTemplate.category,
+        description: newTemplate.description,
+        badgeText: newTemplate.badgeText,
+        defaultMarkdown: newTemplate.defaultMarkdown,
+      });
+      if (!saveRes.ok) {
+        setDocPersistenceError(
+          saveRes.error ||
+            "Não foi possível salvar o modelo personalizado no Supabase. O documento foi aberto no editor, mas não foi gravado no banco."
+        );
+      } else {
+        const updatedCustom = [newTemplate, ...customTemplates];
+        setCustomTemplates(updatedCustom);
+        localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(updatedCustom));
+      }
     }
 
     setIsCreatingCustomDoc(false);
@@ -1536,23 +1655,36 @@ CPF: {CPF} | CNPJ: {CNPJ}
     reader.readAsText(file);
   };
 
-  // Save draft
-  const handleSaveDraft = () => {
+  // Save draft (aguarda confirmação real no Supabase antes de confirmar sucesso)
+  const handleSaveDraft = async () => {
+    setDocPersistenceError(null);
+    const draftId = `draft-${Date.now()}`;
+    const cleanTitle = docTitle || "Documento Sem Título";
+    const docType = selectedTemplate.category === "propostas" ? "proposal" : "declaration";
+
+    const saveRes = await saveDocumentToSupabase({
+      id: draftId,
+      name: cleanTitle,
+      type: docType,
+      content: documentContent,
+    });
+
+    if (!saveRes.success) {
+      setDocPersistenceError(
+        saveRes.message || "Não foi possível salvar o rascunho no banco de dados Supabase. Seu texto foi mantido na tela."
+      );
+      return;
+    }
+
     const newDraft = {
-      id: `draft-${Date.now()}`,
-      title: docTitle || "Documento Sem Título",
+      id: draftId,
+      title: cleanTitle,
       date: new Date().toLocaleString("pt-BR"),
       content: documentContent
     };
-    const updated = [newDraft, ...draftsList.filter(d => d.title !== docTitle)].slice(0, 30);
+    const updated = [newDraft, ...draftsList.filter(d => d.title !== cleanTitle)].slice(0, 30);
     setDraftsList(updated);
     localStorage.setItem("aip_created_docs_drafts", JSON.stringify(updated));
-
-    syncDocumentToSupabase(
-      docTitle || "Documento Sem Título",
-      selectedTemplate.category === "propostas" ? "proposal" : "declaration",
-      documentContent
-    ).catch(e => console.warn("Erro ao salvar rascunho no Supabase:", e));
 
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2000);
@@ -2418,6 +2550,22 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
             })}
           </div>
         </Card>
+      )}
+
+      {/* Erro explícito de persistência no banco de dados */}
+      {docPersistenceError && (
+        <div
+          role="alert"
+          className="bg-destructive/10 border border-destructive/30 text-destructive px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{docPersistenceError}</span>
+          </div>
+          <button onClick={() => setDocPersistenceError(null)} className="text-xs font-bold hover:underline shrink-0">
+            Fechar
+          </button>
+        </div>
       )}
 
       {/* Aviso de documento recém-emitido */}
@@ -3399,7 +3547,13 @@ CPF: ${repCpf} | CNPJ: ${compCnpj}`;
                       </Button>
 
                       <Button
-                        onClick={() => {
+                        onClick={async () => {
+                          setDocPersistenceError(null);
+                          const deleted = await deleteDocumentFromSupabase(draft.id);
+                          if (!deleted) {
+                            setDocPersistenceError("Não foi possível excluir o rascunho no banco de dados Supabase.");
+                            return;
+                          }
                           const updated = draftsList.filter(d => d.id !== draft.id);
                           setDraftsList(updated);
                           localStorage.setItem("aip_created_docs_drafts", JSON.stringify(updated));

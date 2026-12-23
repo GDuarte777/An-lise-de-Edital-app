@@ -547,6 +547,16 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
           }
 
           const isManuallyOrdered = localStorage.getItem("aip_certificates_manually_ordered") === "true";
+          const hasServerPositions = merged.some(
+            (c) => typeof c.position === "number" && c.position > 0
+          );
+          if (hasServerPositions) {
+            return [...merged].sort((a, b) => {
+              const pa = typeof a.position === "number" ? a.position : Number.MAX_SAFE_INTEGER;
+              const pb = typeof b.position === "number" ? b.position : Number.MAX_SAFE_INTEGER;
+              return pa - pb;
+            });
+          }
           if (!isManuallyOrdered) {
             const uploaded = merged.filter((c) => !!c.fileUploaded);
             const empty = merged.filter((c) => !c.fileUploaded);
@@ -930,8 +940,22 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       const updated = [...certs];
       const [removed] = updated.splice(mainSourceIdx, 1);
       updated.splice(mainTargetIdx, 0, removed);
+      const updatedWithPosition = updated.map((c, idx) => ({ ...c, position: idx }));
       setHasManuallyOrdered(true);
-      setCerts(updated);
+      setCerts(updatedWithPosition);
+      Promise.all(updatedWithPosition.map((c) => saveCertificateToSupabase(c)))
+        .then((results) => {
+          const failed = results.find((r) => !r.success);
+          if (failed) {
+            triggerAlert(
+              failed.message ||
+                "A nova ordem foi exibida, mas falhou ao sincronizar no banco de dados Supabase."
+            );
+          }
+        })
+        .catch(() => {
+          triggerAlert("Não foi possível salvar a nova ordem das certidões no Supabase.");
+        });
     }
     
     setRowDraggingIndex(null);
@@ -1163,6 +1187,15 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
           : {}),
       };
 
+      const saveRes = await saveCertificateToSupabase(updatedItem);
+      if (!saveRes.success) {
+        triggerAlert(
+          saveRes.message || "Não foi possível salvar a edição da certidão no banco de dados Supabase."
+        );
+        setSalvandoCertidao(false);
+        return;
+      }
+
       if (modalFilePayload?.base64) {
         void salvarArquivoCertidaoNoIndexedDB(editingCert.id, {
           fileBase64: modalFilePayload.base64,
@@ -1177,9 +1210,6 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       );
       setCerts(updated);
       setEditingCert(null);
-      
-      // Sync instantly
-      saveCertificateToSupabase(updatedItem).catch(err => console.warn("Erro ao salvar edição no Supabase:", err));
     } else {
       // Add
       const newId = `cert-${Date.now()}`;
@@ -1190,6 +1220,7 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
         expirationDate: finalExpirationDate,
         notes: finalNotes,
         status: calculatedStatus,
+        position: 0,
         fileUploaded: !!modalFilePayload,
         ...(modalFilePayload
           ? {
@@ -1201,6 +1232,16 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
             }
           : {}),
       };
+
+      const saveRes = await saveCertificateToSupabase(newCert);
+      if (!saveRes.success) {
+        triggerAlert(
+          saveRes.message || "Não foi possível salvar a nova certidão no banco de dados Supabase."
+        );
+        setSalvandoCertidao(false);
+        return;
+      }
+
       if (modalFilePayload?.base64) {
         void salvarArquivoCertidaoNoIndexedDB(newId, {
           fileBase64: modalFilePayload.base64,
@@ -1210,9 +1251,6 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       }
       limparCertidaoExcluida(newId);
       setCerts(prev => [newCert, ...prev]);
-      
-      // Sync instantly
-      saveCertificateToSupabase(newCert).catch(err => console.warn("Erro ao salvar nova certidão no Supabase:", err));
 
       // Fallback caso o arquivo tenha sido selecionado mas ainda não processado no modal
       if (arquivoNovaCertidao && !modalFilePayload) {
@@ -1273,10 +1311,14 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
     triggerConfirm(
       "Confirmar Exclusão",
       "Tem certeza que deseja excluir esta certidão personalizada?",
-      () => {
+      async () => {
+        const deleted = await deleteCertificateFromSupabase(id);
+        if (!deleted) {
+          triggerAlert("Não foi possível excluir a certidão do banco de dados Supabase. Tente novamente.");
+          return;
+        }
         marcarCertidaoExcluida(id);
         void removerArquivoCertidaoDoIndexedDB(id);
-        deleteCertificateFromSupabase(id).catch(e => console.warn("Erro ao deletar certidão do Supabase:", e));
         setCerts(prev => prev.filter(c => c.id !== id));
       }
     );
@@ -1290,15 +1332,20 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
       "Excluir Documento",
       `Deseja excluir ${labelDoc} definitivamente da sua lista de documentações?`,
       async () => {
-        marcarCertidaoExcluida(certId);
-        void removerArquivoCertidaoDoIndexedDB(certId);
-        setCerts((prev) => prev.filter((c) => c.id !== certId));
         try {
-          await deleteCertificateFromSupabase(certId);
+          const deleted = await deleteCertificateFromSupabase(certId);
+          if (!deleted) {
+            triggerAlert("Não foi possível excluir o documento do banco de dados Supabase. Tente novamente.");
+            return;
+          }
+          marcarCertidaoExcluida(certId);
+          void removerArquivoCertidaoDoIndexedDB(certId);
+          setCerts((prev) => prev.filter((c) => c.id !== certId));
           setInfoMessage("Documento excluído com sucesso!");
           setTimeout(() => setInfoMessage(null), 5000);
         } catch (e) {
           console.error("Erro ao deletar certidão do Supabase:", e);
+          triggerAlert("Erro ao excluir documento no banco de dados Supabase.");
         }
       }
     );
@@ -1314,18 +1361,20 @@ export default function CompanyDocsTab({ companyData, setCompanyData, activeEdit
           } 
         : c
     );
-    setCerts(updatedCerts);
-    
     const certToUpdate = updatedCerts.find(c => c.id === certId);
     if (certToUpdate) {
       try {
         const res = await saveCertificateToSupabase(certToUpdate);
-        if (res.success) {
-          setInfoMessage("Documento aprovado manualmente com sucesso!");
-          setTimeout(() => setInfoMessage(null), 4000);
+        if (!res.success) {
+          triggerAlert(res.message || "Não foi possível salvar a aprovação manual no banco de dados Supabase.");
+          return;
         }
+        setCerts(updatedCerts);
+        setInfoMessage("Documento aprovado manualmente com sucesso!");
+        setTimeout(() => setInfoMessage(null), 4000);
       } catch (err) {
         console.warn("Erro ao salvar aprovação manual no Supabase:", err);
+        triggerAlert("Erro ao salvar aprovação manual no banco de dados Supabase.");
       }
     }
   };

@@ -6,16 +6,18 @@ import {
   classificarFormatoDocumentoPncp,
   ehContratacaoAbertaPncp,
   escolherArquivosPrincipaisEdital,
+  filtrarItensPorFiltrosAvancadosPncp,
   formatarDataPncp,
   montarQueryBuscaIndexadaPncp,
   montarQueryContratacoes,
   normalizarItemBuscaIndexadaPncp,
   normalizarTextoBuscaPncp,
   parseNumeroControlePNCP,
+  type FiltrosAvancadosPncp,
   type StatusBuscaPncp,
 } from "./pncpQuery";
 
-export interface ParametrosBuscaPncpCliente {
+export interface ParametrosBuscaPncpCliente extends FiltrosAvancadosPncp {
   pagina: number;
   tamanhoPagina: number;
   status: StatusBuscaPncp;
@@ -37,6 +39,7 @@ export interface RespostaBuscaPncpCliente {
   avisosPNCP: string[];
   source: string;
   aviso?: string;
+  facetas?: Record<string, any> | null;
 }
 
 export interface ArquivoAnexoPronto {
@@ -129,6 +132,23 @@ function normalizarItemConsultaDireta(item: any): any {
     sequencialCompra: sequencial,
     tituloDocumento,
     modalidadeNome,
+    tipoInstrumentoConvocatorioId:
+      item?.tipoInstrumentoConvocatorioCodigo != null
+        ? String(item.tipoInstrumentoConvocatorioCodigo)
+        : undefined,
+    tipoInstrumentoConvocatorioNome: tipoInstrumento,
+    modoDisputaId: item?.modoDisputaId != null ? String(item.modoDisputaId) : undefined,
+    modoDisputaNome: item?.modoDisputaNome || undefined,
+    criterioJulgamentoId: item?.criterioJulgamentoId != null ? String(item.criterioJulgamentoId) : undefined,
+    criterioJulgamentoNome: item?.criterioJulgamentoNome || undefined,
+    amparoLegalId: item?.amparoLegal?.codigo != null ? String(item.amparoLegal.codigo) : undefined,
+    amparoLegalNome: item?.amparoLegal?.nome || undefined,
+    normativoBaseId: item?.amparoLegal?.normativoBase?.id != null ? String(item.amparoLegal.normativoBase.id) : undefined,
+    normativoBaseNome: item?.amparoLegal?.normativoBase?.nome || undefined,
+    esferaId: item?.orgaoEntidade?.esferaId ? String(item.orgaoEntidade.esferaId).toUpperCase() : undefined,
+    poderId: item?.orgaoEntidade?.poderId ? String(item.orgaoEntidade.poderId).toUpperCase() : undefined,
+    codigoIbge: item?.unidadeOrgao?.codigoIbge ? String(item.unidadeOrgao.codigoIbge).replace(/\D/g, "") : undefined,
+    orcamentoSigiloso: Boolean(item?.orcamentoSigiloso),
     fonteId: item?.usuarioId != null ? String(item.usuarioId) : item?.fonteId || "",
     fonteNome: item?.usuarioNome || item?.fonteNome || "",
     dataAtualizacaoPncp: item?.dataAtualizacao || item?.dataPublicacaoPncp || "",
@@ -602,6 +622,25 @@ export async function buscarContratacoesPncp(
     if (direto) return direto;
   }
 
+  const filtrosAvancados: FiltrosAvancadosPncp = {
+    tiposInstrumento: params.tiposInstrumento,
+    anos: params.anos,
+    orgaos: params.orgaos,
+    unidades: params.unidades,
+    municipios: params.municipios,
+    esferas: params.esferas,
+    poderes: params.poderes,
+    emendaParlamentar: params.emendaParlamentar,
+    normativos: params.normativos,
+    amparosLegais: params.amparosLegais,
+    modosDisputa: params.modosDisputa,
+    criteriosJulgamento: params.criteriosJulgamento,
+    fornecedores: params.fornecedores,
+    itemSigiloso: params.itemSigiloso,
+    notaFiscalEletronica: params.notaFiscalEletronica,
+  };
+  const temAnosEspecificos = Array.isArray(params.anos) && params.anos.length > 0;
+
   // 1ª Camada: Índice Oficial de Busca do PNCP (/api/search/) direto do navegador
   try {
     const queryCombinada = [q, !/^\d+$/.test(municipio) ? municipio : ""]
@@ -617,6 +656,7 @@ export async function buscarContratacoesPncp(
       ufs: selectedUfs,
       modalidades: selectedModalidades,
       fontes: selectedFontes,
+      ...filtrosAvancados,
     });
 
     const respSearch = await fetchComTimeout(
@@ -656,7 +696,13 @@ export async function buscarContratacoesPncp(
           );
         }
 
-        if (params.periodDays && params.periodDays > 0) {
+        // Refinamento seguro nos campos presentes no item (sem descartar quando o índice já filtrou server-side)
+        normalizados = filtrarItensPorFiltrosAvancadosPncp(normalizados, filtrosAvancados, {
+          strictQuandoAusente: false,
+        });
+
+        // Quando o usuário escolhe explicitamente "Ano da Contratação" (ex.: 2024), não recortar por últimos N dias
+        if (!temAnosEspecificos && params.periodDays && params.periodDays > 0) {
           const corteMs = Date.now() - params.periodDays * 86_400_000;
           normalizados = normalizados.filter((i: any) => {
             const rawDate = i.dataPublicacaoPncp || i.dataAtualizacaoPncp;
@@ -683,6 +729,7 @@ export async function buscarContratacoesPncp(
           resultadoParcial: false,
           avisosPNCP: [],
           source: "pncp_api_real",
+          facetas: json.filters && typeof json.filters === "object" ? json.filters : null,
         };
       }
     }
@@ -705,6 +752,13 @@ export async function buscarContratacoesPncp(
     const modsAlvo = selectedModalidades.length > 0 ? selectedModalidades.slice(0, 4) : ["6", "8", "4"];
     const ufAlvo = selectedUfs.length === 1 ? selectedUfs[0] : undefined;
 
+    const municipioCodigoUnico =
+      Array.isArray(params.municipios) && params.municipios.length === 1
+        ? params.municipios[0]
+        : /^\d+$/.test(municipio)
+        ? municipio
+        : undefined;
+
     const respostas = await Promise.all(
       modsAlvo.map(async (mod) => {
         const query = montarQueryContratacoes({
@@ -715,7 +769,7 @@ export async function buscarContratacoesPncp(
           dataInicial,
           dataFinal,
           uf: ufAlvo,
-          municipio: /^\d+$/.test(municipio) ? municipio : undefined,
+          municipio: municipioCodigoUnico,
         });
         const r = await fetchComTimeout(
           `${PNCP_CONSULTA_URL}/${endpoint}?${query}`,
@@ -771,6 +825,10 @@ export async function buscarContratacoesPncp(
         );
       }
 
+      agregados = filtrarItensPorFiltrosAvancadosPncp(agregados, filtrosAvancados, {
+        strictQuandoAusente: false,
+      });
+
       if (params.status === "abertas" || params.status === "recebendo_proposta") {
         agregados = agregados.filter((i) => ehContratacaoAbertaPncp(i));
       }
@@ -779,8 +837,11 @@ export async function buscarContratacoesPncp(
         String(b.dataPublicacaoPncp || "").localeCompare(String(a.dataPublicacaoPncp || ""))
       );
 
+      const temFiltroAvancado = Object.values(filtrosAvancados).some((v) =>
+        Array.isArray(v) ? v.length > 0 : Boolean(v)
+      );
       const totalFinal =
-        q || municipio || selectedUfs.length > 1 || selectedFontes.length > 0 || params.status === "abertas"
+        q || municipio || selectedUfs.length > 1 || selectedFontes.length > 0 || temFiltroAvancado || params.status === "abertas"
           ? agregados.length
           : Math.max(agregados.length, totalEstimado);
       const fatia = aplicarCachePrecosContratacoesPncp(agregados.slice(0, pageSize));
@@ -830,7 +891,10 @@ export async function buscarContratacoesPncp(
   }
 
   const rawData = Array.isArray(json?.data) ? json.data : [];
-  const data = aplicarCachePrecosContratacoesPncp(rawData);
+  const filtradosProxy = filtrarItensPorFiltrosAvancadosPncp(rawData, filtrosAvancados, {
+    strictQuandoAusente: false,
+  });
+  const data = aplicarCachePrecosContratacoesPncp(filtradosProxy);
   return {
     data,
     totalRegistros: Number(json?.totalRegistros) || data.length,

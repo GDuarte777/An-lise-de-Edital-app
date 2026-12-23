@@ -7,20 +7,47 @@ import { getSupabaseFullSchemaSQL } from "./supabaseClient";
 describe("script de schema — Bloco de Notas", () => {
   const sql = getSupabaseFullSchemaSQL();
 
-  it("cria as tabelas de notas e cotações manuais", () => {
+  it("cria as tabelas de notas, cotações manuais e persistência completa da plataforma", () => {
     expect(sql).toContain("create table if not exists public.pastas_notas");
     expect(sql).toContain("create table if not exists public.notas_bloco");
     expect(sql).toContain("create table if not exists public.cotacoes_manuais_disputas");
+    expect(sql).toContain("create table if not exists public.disputas_salvas_radar");
+    expect(sql).toContain("create table if not exists public.radar_autopilot_estado");
+    expect(sql).toContain("create table if not exists public.radar_autopilot_kits");
+    expect(sql).toContain("create table if not exists public.modelos_documentos_usuario");
+  });
+
+  it("inclui as colunas de flags de disputa e ordenação de certidões", () => {
+    expect(sql).toContain("add column if not exists no_calendario");
+    expect(sql).toContain("add column if not exists verificado");
+    expect(sql).toContain("add column if not exists analisado_por_ia");
+    expect(sql).toContain("add column if not exists position integer");
   });
 
   it("liga RLS nas tabelas", () => {
-    expect(sql).toContain("alter table public.pastas_notas enable row level security");
-    expect(sql).toContain("alter table public.notas_bloco enable row level security");
-    expect(sql).toContain("alter table public.cotacoes_manuais_disputas enable row level security");
+    for (const tabela of [
+      "pastas_notas",
+      "notas_bloco",
+      "cotacoes_manuais_disputas",
+      "disputas_salvas_radar",
+      "radar_autopilot_estado",
+      "radar_autopilot_kits",
+      "modelos_documentos_usuario",
+    ]) {
+      expect(sql).toContain(`alter table public.${tabela} enable row level security`);
+    }
   });
 
   it("restringe cada linha ao seu dono — nunca using (true)", () => {
-    for (const tabela of ["pastas_notas", "notas_bloco", "cotacoes_manuais_disputas"]) {
+    for (const tabela of [
+      "pastas_notas",
+      "notas_bloco",
+      "cotacoes_manuais_disputas",
+      "disputas_salvas_radar",
+      "radar_autopilot_estado",
+      "radar_autopilot_kits",
+      "modelos_documentos_usuario",
+    ]) {
       const politica = new RegExp(
         `create policy "Acesso proprio ${tabela}" on public\\.${tabela}\\s+for all using \\(auth\\.uid\\(\\)::text = user_id::text\\)\\s+with check \\(auth\\.uid\\(\\)::text = user_id::text\\)`,
       );
@@ -39,5 +66,8 @@ describe("script de schema — Bloco de Notas", () => {
     expect(sql).toContain("notas_bloco_user_atualizada_idx");
     expect(sql).toContain("notas_bloco_pasta_idx");
     expect(sql).toContain("cotacoes_manuais_disputas_user_updated_idx");
+    expect(sql).toContain("disputas_salvas_radar_user_salvo_idx");
+    expect(sql).toContain("radar_autopilot_kits_user_updated_idx");
+    expect(sql).toContain("modelos_documentos_usuario_user_updated_idx");
   });
 });

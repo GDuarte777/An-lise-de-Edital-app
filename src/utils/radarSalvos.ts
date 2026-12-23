@@ -1,7 +1,7 @@
 import {
   fetchDisputasSalvasRadarFromSupabase,
-  saveDisputaSalvaRadarToSupabase,
-  deleteDisputaSalvaRadarFromSupabase,
+  saveDisputaSalvaRadarDetalhado,
+  deleteDisputaSalvaRadarDetalhado,
 } from "./supabaseClient";
 
 export interface DisputaSalvaRadar {
@@ -39,6 +39,7 @@ export interface DisputaSalvaRadar {
 const STORAGE_KEY = "aip_radar_disputas_salvas";
 const PENDENTES_KEY = "aip_radar_salvos_pendentes";
 const REMOVIDOS_KEY = "aip_radar_salvos_removidos";
+const MIGRADOS_KEY = "aip_radar_salvos_migrados_v1";
 
 export function chaveDisputaSalva(item: { numeroControlePNCP?: string; id?: string }): string {
   return String(item.numeroControlePNCP || item.id || "").trim();
@@ -136,37 +137,41 @@ export function alternarDisputaSalva(
   return { lista: novaLista, salvo: true, chave, itemSalvo: novoItem };
 }
 
+export async function persistirAlternanciaSalvoComResultado(resultado: {
+  salvo: boolean;
+  chave: string;
+  itemSalvo?: DisputaSalvaRadar;
+}): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  if (!resultado.chave) return { ok: false, error: "Identificador do item ausente." };
+  if (resultado.salvo && resultado.itemSalvo) {
+    const res = await saveDisputaSalvaRadarDetalhado(
+      resultado.chave,
+      resultado.itemSalvo,
+      resultado.itemSalvo.salvoEm
+    );
+    if (res.ok) {
+      const pendentes = lerSet(PENDENTES_KEY);
+      pendentes.delete(resultado.chave);
+      gravarSet(PENDENTES_KEY, pendentes);
+    }
+    return res;
+  }
+
+  const res = await deleteDisputaSalvaRadarDetalhado(resultado.chave);
+  if (res.ok) {
+    const removidos = lerSet(REMOVIDOS_KEY);
+    removidos.delete(resultado.chave);
+    gravarSet(REMOVIDOS_KEY, removidos);
+  }
+  return res;
+}
+
 export function persistirAlternanciaSalvoNaNuvem(resultado: {
   salvo: boolean;
   chave: string;
   itemSalvo?: DisputaSalvaRadar;
 }): void {
-  if (!resultado.chave) return;
-  if (resultado.salvo && resultado.itemSalvo) {
-    saveDisputaSalvaRadarToSupabase(
-      resultado.chave,
-      resultado.itemSalvo,
-      resultado.itemSalvo.salvoEm
-    )
-      .then((ok) => {
-        if (ok) {
-          const pendentes = lerSet(PENDENTES_KEY);
-          pendentes.delete(resultado.chave);
-          gravarSet(PENDENTES_KEY, pendentes);
-        }
-      })
-      .catch(() => {});
-  } else {
-    deleteDisputaSalvaRadarFromSupabase(resultado.chave)
-      .then((ok) => {
-        if (ok) {
-          const removidos = lerSet(REMOVIDOS_KEY);
-          removidos.delete(resultado.chave);
-          gravarSet(REMOVIDOS_KEY, removidos);
-        }
-      })
-      .catch(() => {});
-  }
+  void persistirAlternanciaSalvoComResultado(resultado).catch(() => {});
 }
 
 export async function sincronizarDisputasSalvasComNuvem(
@@ -175,48 +180,49 @@ export async function sincronizarDisputasSalvasComNuvem(
   const res = await fetchDisputasSalvasRadarFromSupabase();
   if (!res.ok) return locaisAtuais;
 
+  const userId = String(res.userId || "anon");
   const pendentes = lerSet(PENDENTES_KEY);
   const removidos = lerSet(REMOVIDOS_KEY);
+  const migrados = lerSet(MIGRADOS_KEY);
   const mapa = new Map<string, DisputaSalvaRadar>();
 
   // Primeiro adiciona remotos (ignorando itens removidos localmente ainda pendentes de delete)
   for (const raw of res.rows) {
     const chave = chaveDisputaSalva(raw);
     if (!chave) continue;
+    const chaveMigracao = `${userId}::${chave}`;
+    if (!migrados.has(chaveMigracao)) {
+      migrados.add(chaveMigracao);
+    }
     if (removidos.has(chave)) {
-      deleteDisputaSalvaRadarFromSupabase(chave)
-        .then((ok) => {
-          if (ok) {
-            const set = lerSet(REMOVIDOS_KEY);
-            set.delete(chave);
-            gravarSet(REMOVIDOS_KEY, set);
-          }
-        })
-        .catch(() => {});
+      const delRes = await deleteDisputaSalvaRadarDetalhado(chave);
+      if (delRes.ok) {
+        removidos.delete(chave);
+        gravarSet(REMOVIDOS_KEY, removidos);
+      }
       continue;
     }
     mapa.set(chave, { ...raw, precoCarregando: false });
   }
 
-  // Preserva itens locais pendentes de upload e reenvia em segundo plano
+  // Migra automaticamente favoritos legados locais sem duplicar (1x por usuário+chave)
   for (const local of locaisAtuais) {
     const chave = chaveDisputaSalva(local);
-    if (!chave) continue;
-    if (pendentes.has(chave) || !mapa.has(chave)) {
-      if (pendentes.has(chave)) {
-        mapa.set(chave, local);
-        saveDisputaSalvaRadarToSupabase(chave, local, local.salvoEm)
-          .then((ok) => {
-            if (ok) {
-              const set = lerSet(PENDENTES_KEY);
-              set.delete(chave);
-              gravarSet(PENDENTES_KEY, set);
-            }
-          })
-          .catch(() => {});
-      }
+    if (!chave || mapa.has(chave)) continue;
+    const chaveMigracao = `${userId}::${chave}`;
+    const precisaSubir = pendentes.has(chave) || !migrados.has(chaveMigracao);
+    if (!precisaSubir) continue;
+
+    const saveRes = await saveDisputaSalvaRadarDetalhado(chave, local, local.salvoEm);
+    if (saveRes.ok) {
+      mapa.set(chave, local);
+      pendentes.delete(chave);
+      migrados.add(chaveMigracao);
     }
   }
+
+  gravarSet(PENDENTES_KEY, pendentes);
+  gravarSet(MIGRADOS_KEY, migrados);
 
   const mesclada = Array.from(mapa.values()).sort(
     (a, b) => new Date(b.salvoEm).getTime() - new Date(a.salvoEm).getTime()

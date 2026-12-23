@@ -196,6 +196,7 @@ export default function PricingCalculatorTab({ companyData, activeEdital }: Pric
     }
   });
   const [showConfirmClearSimulations, setShowConfirmClearSimulations] = useState(false);
+  const [simPersistenceError, setSimPersistenceError] = useState<string | null>(null);
 
   useEffect(() => {
     async function loadSimulations() {
@@ -618,7 +619,8 @@ Retorne o JSON no seguinte formato:
   const descontoPercentual = valorMaximo > 0 ? (descontoOferecidoR$ / valorMaximo) * 100 : 0;
 
   // Handle Save Simulation
-  const handleSaveSimulation = () => {
+  const handleSaveSimulation = async () => {
+    setSimPersistenceError(null);
     const newSim: PriceSimulation = {
       id: Date.now().toString(),
       title: simulationTitle || "Planilha de Custo S/N",
@@ -639,8 +641,23 @@ Retorne o JSON no seguinte formato:
       outrasDespesasTotais
     };
 
-    saveSimulacaoToSupabase(newSim).catch(e => console.warn("Erro ao salvar simulação no Supabase:", e));
-    setSimulations(prev => [newSim, ...prev]);
+    const res = await saveSimulacaoToSupabase(newSim);
+    if (!res.success) {
+      setSimPersistenceError(
+        res.message || "Não foi possível salvar a simulação no banco de dados Supabase. Tente novamente."
+      );
+      return;
+    }
+
+    setSimulations(prev => {
+      const updated = [newSim, ...prev];
+      try {
+        localStorage.setItem("aip_pricing_simulations", JSON.stringify(updated));
+      } catch {
+        // ignore storage quota errors
+      }
+      return updated;
+    });
     confetti({ particleCount: 80, spread: 50, origin: { y: 0.8 } });
   };
 
@@ -714,6 +731,25 @@ Status da Simulação: ${marginAnalysis.label}
 
   return (
     <div id="pricing-calculator-tab" className="space-y-6 text-foreground animate-fade-in select-text max-w-7xl mx-auto">
+
+      {simPersistenceError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{simPersistenceError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSimPersistenceError(null)}
+            className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* TOP CONTROLS & HEADER */}
       <Card className="flex-col md:flex-row items-stretch md:items-center justify-between gap-4 px-4 md:px-5 py-4 md:py-5">
@@ -1285,8 +1321,15 @@ Status da Simulação: ${marginAnalysis.label}
                         <Button
                           variant="ghost"
                           size="icon"
-                          onClick={() => {
-                            deleteSimulacaoFromSupabase(sim.id).catch(e => console.warn("Erro ao deletar do Supabase:", e));
+                          onClick={async () => {
+                            setSimPersistenceError(null);
+                            const ok = await deleteSimulacaoFromSupabase(sim.id);
+                            if (!ok) {
+                              setSimPersistenceError(
+                                "Não foi possível excluir a simulação no banco de dados Supabase. Tente novamente."
+                              );
+                              return;
+                            }
                             const updated = simulations.filter(s => s.id !== sim.id);
                             setSimulations(updated);
                             localStorage.setItem("aip_pricing_simulations", JSON.stringify(updated));

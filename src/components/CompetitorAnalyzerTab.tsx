@@ -58,6 +58,7 @@ export default function CompetitorAnalyzerTab({ activeEdital }: CompetitorAnalyz
   // Competitor audit history (Supabase with Local fallback)
   const [competitorHistory, setCompetitorHistory] = useState<CompetitorHistoryItem[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [competitorPersistenceError, setCompetitorPersistenceError] = useState<string | null>(null);
 
   useEffect(() => {
     async function loadCompetitorHistory() {
@@ -265,13 +266,20 @@ export default function CompetitorAnalyzerTab({ activeEdital }: CompetitorAnalyz
           analysis: analysisResult
         };
 
-        saveCompetitorToSupabase(newHistoryItem).catch((e) => console.warn("Erro ao salvar concorrente no Supabase:", e));
-
-        setCompetitorHistory(prev => {
-          const updated = [newHistoryItem, ...prev];
-          localStorage.setItem("aip_competitors_history", JSON.stringify(updated));
-          return updated;
-        });
+        setCompetitorPersistenceError(null);
+        const saveRes = await saveCompetitorToSupabase(newHistoryItem);
+        if (!saveRes.success) {
+          setCompetitorPersistenceError(
+            saveRes.message ||
+              "A auditoria foi gerada abaixo, mas falhou ao salvar no histórico do banco de dados Supabase."
+          );
+        } else {
+          setCompetitorHistory(prev => {
+            const updated = [newHistoryItem, ...prev];
+            localStorage.setItem("aip_competitors_history", JSON.stringify(updated));
+            return updated;
+          });
+        }
       } else {
         alert("A IA não retornou dados estruturados. Tente novamente.");
       }
@@ -313,7 +321,7 @@ export default function CompetitorAnalyzerTab({ activeEdital }: CompetitorAnalyz
     setActiveSubTab("report");
   };
 
-  const handleDeleteHistory = (id: string, e: React.MouseEvent) => {
+  const handleDeleteHistory = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (deletingId !== id) {
       setDeletingId(id);
@@ -323,7 +331,16 @@ export default function CompetitorAnalyzerTab({ activeEdital }: CompetitorAnalyz
       return;
     }
 
-    deleteCompetitorFromSupabase(id).catch((err) => console.warn("Erro ao deletar concorrente do Supabase:", err));
+    setCompetitorPersistenceError(null);
+    const deleted = await deleteCompetitorFromSupabase(id);
+    if (!deleted) {
+      setCompetitorPersistenceError(
+        "Não foi possível excluir a auditoria do banco de dados Supabase. Tente novamente."
+      );
+      setDeletingId(null);
+      return;
+    }
+
     const updated = competitorHistory.filter(h => h.id !== id);
     setCompetitorHistory(updated);
     localStorage.setItem("aip_competitors_history", JSON.stringify(updated));
@@ -335,6 +352,25 @@ export default function CompetitorAnalyzerTab({ activeEdital }: CompetitorAnalyz
 
   return (
     <div className="space-y-6">
+
+      {competitorPersistenceError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{competitorPersistenceError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCompetitorPersistenceError(null)}
+            className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* Banner de Operação Simplificada */}
       <Card className="rounded-2xl p-6 justify-between shadow-xs relative overflow-hidden">

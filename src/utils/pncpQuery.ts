@@ -193,7 +193,25 @@ export function montarQueryContratacoes(p: ParametrosConsulta): string {
   return query.toString();
 }
 
-export interface ParametrosBuscaIndexadaPncp {
+export interface FiltrosAvancadosPncp {
+  tiposInstrumento?: string[];
+  anos?: string[];
+  orgaos?: string[];
+  unidades?: string[];
+  municipios?: string[];
+  esferas?: string[];
+  poderes?: string[];
+  emendaParlamentar?: "" | "true" | "false";
+  normativos?: string[];
+  amparosLegais?: string[];
+  modosDisputa?: string[];
+  criteriosJulgamento?: string[];
+  fornecedores?: string[];
+  itemSigiloso?: "" | "true" | "false";
+  notaFiscalEletronica?: "" | "true" | "false";
+}
+
+export interface ParametrosBuscaIndexadaPncp extends FiltrosAvancadosPncp {
   q?: string;
   municipio?: string;
   ufs?: string[];
@@ -211,8 +229,8 @@ export interface ParametrosBuscaIndexadaPncp {
  * uma modalidade por vez e não filtra palavras-chave no servidor, o `/api/search/`
  * é o mesmo motor usado pela interface web oficial `pncp.gov.br/app/editais`:
  * pesquisa em todas as modalidades simultaneamente, suporta `status=todos`
- * (abertas e encerradas), `recebendo_proposta` ou `encerradas`, aceita `q`,
- * `uf`, `modalidades` e `fontes` separados por `|` e responde em menos de 1 segundo.
+ * (abertas e encerradas), `recebendo_proposta` ou `encerradas`, aceita todos os
+ * 18 filtros oficiais separados por `|` e responde em menos de 1 segundo.
  */
 export function montarQueryBuscaIndexadaPncp(p: ParametrosBuscaIndexadaPncp): string {
   const pagina = Math.max(1, p.pagina ?? 1);
@@ -240,21 +258,216 @@ export function montarQueryBuscaIndexadaPncp(p: ParametrosBuscaIndexadaPncp): st
     query.set("q", termos);
   }
 
-  // O motor /api/search/ do PNCP exige o parâmetro no plural `ufs` (separado por `|`).
-  // Enviar `uf` no singular é ignorado silenciosamente pelo portal.
-  if (Array.isArray(p.ufs) && p.ufs.length > 0) {
-    query.set("ufs", p.ufs.map(u => u.trim().toUpperCase()).filter(Boolean).join("|"));
-  }
+  const anexarLista = (chave: string, valores?: string[], transform?: (v: string) => string) => {
+    if (!Array.isArray(valores) || valores.length === 0) return;
+    const limpos = Array.from(
+      new Set(
+        valores
+          .map((v) => (transform ? transform(String(v)) : String(v).trim()))
+          .filter(Boolean)
+      )
+    );
+    if (limpos.length > 0) {
+      query.set(chave, limpos.join("|"));
+    }
+  };
 
-  if (Array.isArray(p.modalidades) && p.modalidades.length > 0) {
-    query.set("modalidades", p.modalidades.map(m => String(m).trim()).filter(Boolean).join("|"));
-  }
+  // O motor /api/search/ do PNCP exige parâmetros no plural separados por `|`.
+  anexarLista("ufs", p.ufs, (u) => u.trim().toUpperCase());
+  anexarLista("modalidades", p.modalidades);
+  anexarLista("fontes", p.fontes);
+  anexarLista("tipos_instrumento_convocatorio", p.tiposInstrumento);
+  anexarLista("anos", p.anos, (a) => a.replace(/\D/g, ""));
+  anexarLista("orgaos", p.orgaos, (o) => {
+    const digitos = o.replace(/\D/g, "");
+    return digitos.length === 14 ? digitos : o.trim();
+  });
+  anexarLista("unidades", p.unidades);
 
-  if (Array.isArray(p.fontes) && p.fontes.length > 0) {
-    query.set("fontes", p.fontes.map(f => String(f).trim()).filter(Boolean).join("|"));
+  const municipiosCombinados = [
+    ...(Array.isArray(p.municipios) ? p.municipios : []),
+    ...(p.municipio && /^\d+$/.test(p.municipio.trim()) ? [p.municipio.trim()] : []),
+  ];
+  anexarLista("municipios", municipiosCombinados);
+
+  anexarLista("esferas", p.esferas, (e) => e.trim().toUpperCase());
+  anexarLista("poderes", p.poderes, (pod) => pod.trim().toUpperCase());
+  anexarLista("normativos", p.normativos);
+  anexarLista("amparos_legais", p.amparosLegais);
+  anexarLista("modos_disputa", p.modosDisputa);
+  anexarLista("criterios_julgamento", p.criteriosJulgamento);
+  anexarLista("fornecedores", p.fornecedores, (f) => {
+    const digitos = f.replace(/\D/g, "");
+    return digitos.length === 11 || digitos.length === 14 ? digitos : f.trim();
+  });
+
+  if (p.emendaParlamentar === "true" || p.emendaParlamentar === "false") {
+    query.set("emenda_parlamentar", p.emendaParlamentar);
+  }
+  if (p.itemSigiloso === "true" || p.itemSigiloso === "false") {
+    query.set("item_sigiloso", p.itemSigiloso);
+  }
+  if (p.notaFiscalEletronica === "true" || p.notaFiscalEletronica === "false") {
+    query.set("nota_fiscal_eletronica", p.notaFiscalEletronica);
   }
 
   return query.toString();
+}
+
+/**
+ * Aplica refinamento seguro sobre uma lista de contratações normalizadas
+ * usando os 14 filtros avançados do PNCP (útil tanto para reforçar a resposta
+ * do `/api/search/` quanto para manter consistência no fallback `/api/consulta/v1`).
+ */
+export function filtrarItensPorFiltrosAvancadosPncp<T extends Record<string, any>>(
+  itens: T[],
+  filtros: FiltrosAvancadosPncp,
+  opcoes: { strictQuandoAusente?: boolean } = {}
+): T[] {
+  const strict = Boolean(opcoes.strictQuandoAusente);
+  const temLista = (arr?: string[]) => Array.isArray(arr) && arr.length > 0;
+
+  return itens.filter((item) => {
+    if (temLista(filtros.anos)) {
+      const anoItem = String(item.anoCompra ?? item.ano ?? "").trim();
+      if (anoItem && !filtros.anos!.includes(anoItem)) return false;
+      if (!anoItem && strict) return false;
+    }
+
+    if (temLista(filtros.tiposInstrumento)) {
+      const tipoId = String(item.tipoInstrumentoConvocatorioId ?? "").trim();
+      if (tipoId && !filtros.tiposInstrumento!.includes(tipoId)) return false;
+      if (!tipoId && strict) return false;
+    }
+
+    if (temLista(filtros.orgaos)) {
+      const cnpjItem = String(item.cnpjOrgao || item.orgaoEntidade?.cnpj || "").replace(/\D/g, "");
+      const nomeItem = normalizarTextoBuscaPncp(item.orgaoEntidade?.razaoSocial || "");
+      const bate = filtros.orgaos!.some((sel) => {
+        const selDigits = sel.replace(/\D/g, "");
+        if (selDigits.length === 14 && cnpjItem) return cnpjItem === selDigits;
+        const selNorm = normalizarTextoBuscaPncp(sel);
+        return selNorm.length >= 2 && (nomeItem.includes(selNorm) || cnpjItem === selDigits);
+      });
+      if ((cnpjItem || nomeItem) && !bate) return false;
+    }
+
+    if (temLista(filtros.unidades)) {
+      const codUnid = String(item.unidadeOrgao?.codigoUnidade || item.unidade_codigo || "").trim();
+      const nomeUnid = normalizarTextoBuscaPncp(item.unidadeOrgao?.nomeUnidade || "");
+      const bate = filtros.unidades!.some((sel) => {
+        const clean = sel.trim();
+        if (codUnid && clean === codUnid) return true;
+        const selNorm = normalizarTextoBuscaPncp(clean);
+        return selNorm.length >= 2 && nomeUnid.includes(selNorm);
+      });
+      if (codUnid && !bate) return false;
+      if (!codUnid && strict) return false;
+    }
+
+    if (temLista(filtros.municipios)) {
+      const ibgeItem = String(item.codigoIbge || item.unidadeOrgao?.codigoIbge || "").replace(/\D/g, "");
+      const nomeMun = normalizarTextoBuscaPncp(item.unidadeOrgao?.municipioNome || "");
+      const bate = filtros.municipios!.some((sel) => {
+        const dig = sel.replace(/\D/g, "");
+        if (dig && ibgeItem) return ibgeItem === dig;
+        const selNorm = normalizarTextoBuscaPncp(sel);
+        return selNorm.length >= 2 && nomeMun.includes(selNorm);
+      });
+      if ((ibgeItem || nomeMun) && !bate) return false;
+    }
+
+    if (temLista(filtros.esferas)) {
+      const esferaItem = String(item.esferaId || item.orgaoEntidade?.esferaId || "").trim().toUpperCase();
+      if (esferaItem && !filtros.esferas!.map((e) => e.toUpperCase()).includes(esferaItem)) return false;
+      if (!esferaItem && strict) return false;
+    }
+
+    if (temLista(filtros.poderes)) {
+      const poderItem = String(item.poderId || item.orgaoEntidade?.poderId || "").trim().toUpperCase();
+      if (poderItem && !filtros.poderes!.map((p) => p.toUpperCase()).includes(poderItem)) return false;
+      if (!poderItem && strict) return false;
+    }
+
+    if (temLista(filtros.modosDisputa)) {
+      const modoId = String(item.modoDisputaId ?? "").trim();
+      if (modoId && !filtros.modosDisputa!.includes(modoId)) return false;
+      if (!modoId && strict) return false;
+    }
+
+    if (temLista(filtros.criteriosJulgamento)) {
+      const critId = String(item.criterioJulgamentoId ?? "").trim();
+      if (critId && !filtros.criteriosJulgamento!.includes(critId)) return false;
+      if (!critId && strict) return false;
+    }
+
+    if (temLista(filtros.amparosLegais)) {
+      const amparoId = String(item.amparoLegalId ?? "").trim();
+      if (amparoId && !filtros.amparosLegais!.includes(amparoId)) return false;
+      if (!amparoId && strict) return false;
+    }
+
+    if (temLista(filtros.normativos)) {
+      const normId = String(item.normativoBaseId ?? "").trim();
+      if (normId && !filtros.normativos!.includes(normId)) return false;
+      if (!normId && strict) return false;
+    }
+
+    if (filtros.emendaParlamentar === "true" || filtros.emendaParlamentar === "false") {
+      if (typeof item.emendaParlamentar === "boolean") {
+        const esperado = filtros.emendaParlamentar === "true";
+        if (item.emendaParlamentar !== esperado) return false;
+      } else if (strict) {
+        return false;
+      }
+    }
+
+    if (filtros.itemSigiloso === "true" || filtros.itemSigiloso === "false") {
+      if (typeof item.orcamentoSigiloso === "boolean") {
+        const esperado = filtros.itemSigiloso === "true";
+        if (item.orcamentoSigiloso !== esperado) return false;
+      }
+    }
+
+    if (filtros.notaFiscalEletronica === "true" || filtros.notaFiscalEletronica === "false") {
+      if (typeof item.notaFiscalEletronica === "boolean") {
+        const esperado = filtros.notaFiscalEletronica === "true";
+        if (item.notaFiscalEletronica !== esperado) return false;
+      } else if (strict) {
+        return false;
+      }
+    }
+
+    if (temLista(filtros.fornecedores)) {
+      const listaItem: string[] = [];
+      if (item.niFornecedor) listaItem.push(String(item.niFornecedor));
+      if (item.nomeRazaoSocialFornecedor) listaItem.push(String(item.nomeRazaoSocialFornecedor));
+      if (Array.isArray(item.fornecedores)) {
+        for (const f of item.fornecedores) {
+          if (typeof f === "string") listaItem.push(f);
+          else if (f && typeof f === "object") {
+            if (f.niFornecedor || f.cnpj || f.id) listaItem.push(String(f.niFornecedor || f.cnpj || f.id));
+            if (f.nomeRazaoSocialFornecedor || f.nome) listaItem.push(String(f.nomeRazaoSocialFornecedor || f.nome));
+          }
+        }
+      }
+      if (listaItem.length > 0) {
+        const textoForn = normalizarTextoBuscaPncp(listaItem.join(" "));
+        const digitosForn = listaItem.map((x) => x.replace(/\D/g, "")).filter(Boolean);
+        const bate = filtros.fornecedores!.some((sel) => {
+          const d = sel.replace(/\D/g, "");
+          if (d.length >= 11 && digitosForn.includes(d)) return true;
+          const n = normalizarTextoBuscaPncp(sel);
+          return n.length >= 2 && textoForn.includes(n);
+        });
+        if (!bate) return false;
+      } else if (strict) {
+        return false;
+      }
+    }
+
+    return true;
+  });
 }
 
 /**
@@ -349,6 +562,49 @@ export function normalizarItemBuscaIndexadaPncp(raw: any): any {
     .trim()
     .toUpperCase();
 
+  const poderId = String(
+    raw?.poder_id ||
+      raw?.orgaoEntidade?.poderId ||
+      raw?.poderId ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
+
+  const tipoInstrumentoId =
+    raw?.tipo_instrumento_convocatorio_id ??
+    raw?.tipoInstrumentoConvocatorioCodigo ??
+    raw?.tipoInstrumentoConvocatorioId;
+  const tipoInstrumentoNome = String(
+    raw?.tipo_instrumento_convocatorio_nome ||
+      raw?.tipoInstrumentoConvocatorioNome ||
+      ""
+  ).trim();
+
+  const modoDisputaId = raw?.modo_disputa_id ?? raw?.modoDisputaId;
+  const modoDisputaNome = String(raw?.modo_disputa_nome || raw?.modoDisputaNome || "").trim();
+
+  const criterioJulgamentoId = raw?.criterio_julgamento_id ?? raw?.criterioJulgamentoId;
+  const criterioJulgamentoNome = String(
+    raw?.criterio_julgamento_nome || raw?.criterioJulgamentoNome || ""
+  ).trim();
+
+  const amparoLegalId = raw?.amparo_legal_id ?? raw?.amparoLegal?.codigo ?? raw?.amparoLegalId;
+  const amparoLegalNome = String(
+    raw?.amparo_legal_nome || raw?.amparoLegal?.nome || raw?.amparoLegalNome || ""
+  ).trim();
+
+  const normativoBaseId = raw?.normativo_base_id ?? raw?.amparoLegal?.normativoBase?.id ?? raw?.normativoBaseId;
+  const normativoBaseNome = String(
+    raw?.normativo_base_nome || raw?.amparoLegal?.normativoBase?.nome || raw?.normativoBaseNome || ""
+  ).trim();
+
+  const emendaRaw = raw?.emenda_parlamentar ?? raw?.possuiEmendaParlamentar ?? raw?.emendaParlamentar;
+  const emendaParlamentar = typeof emendaRaw === "boolean" ? emendaRaw : undefined;
+
+  const nfeRaw = raw?.nota_fiscal_eletronica ?? raw?.possuiNotaFiscalEletronica ?? raw?.notaFiscalEletronica;
+  const notaFiscalEletronica = typeof nfeRaw === "boolean" ? nfeRaw : undefined;
+
   return {
     numeroControlePNCP: numeroControle,
     idContratacaoPNCP: numeroControle,
@@ -361,6 +617,18 @@ export function normalizarItemBuscaIndexadaPncp(raw: any): any {
     objetoCompra,
     modalidadeId: modalidadeId ? Number(modalidadeId) || modalidadeId : undefined,
     modalidadeNome,
+    tipoInstrumentoConvocatorioId: tipoInstrumentoId != null ? String(tipoInstrumentoId) : undefined,
+    tipoInstrumentoConvocatorioNome: tipoInstrumentoNome || undefined,
+    modoDisputaId: modoDisputaId != null ? String(modoDisputaId) : undefined,
+    modoDisputaNome: modoDisputaNome || undefined,
+    criterioJulgamentoId: criterioJulgamentoId != null ? String(criterioJulgamentoId) : undefined,
+    criterioJulgamentoNome: criterioJulgamentoNome || undefined,
+    amparoLegalId: amparoLegalId != null ? String(amparoLegalId) : undefined,
+    amparoLegalNome: amparoLegalNome || undefined,
+    normativoBaseId: normativoBaseId != null ? String(normativoBaseId) : undefined,
+    normativoBaseNome: normativoBaseNome || undefined,
+    emendaParlamentar,
+    notaFiscalEletronica,
     situacaoCompraNome: raw?.situacao_nome || raw?.situacaoCompraNome || (raw?.cancelado ? "Cancelada" : "Divulgada no PNCP"),
     dataPublicacaoPncp: raw?.data_publicacao_pncp || raw?.createdAt || raw?.dataPublicacaoPncp || "",
     dataAtualizacaoPncp: raw?.data_atualizacao_pncp || raw?.dataAtualizacao || raw?.data_publicacao_pncp || "",
@@ -382,12 +650,17 @@ export function normalizarItemBuscaIndexadaPncp(raw: any): any {
     fonteId,
     fonteNome,
     esferaId: esferaId || undefined,
+    poderId: poderId || undefined,
     codigoIbge: codigoIbge || undefined,
+    fornecedores: Array.isArray(raw?.fornecedores) ? raw.fornecedores : undefined,
+    niFornecedor: raw?.niFornecedor || raw?.fornecedor_cnpj || undefined,
+    nomeRazaoSocialFornecedor: raw?.nomeRazaoSocialFornecedor || raw?.fornecedor_nome || undefined,
     linkSistemaOrigem: raw?.link_sistema_origem || raw?.linkSistemaOrigem || "",
     orgaoEntidade: {
       cnpj,
       razaoSocial: orgaoNome,
       ...(esferaId ? { esferaId } : {}),
+      ...(poderId ? { poderId } : {}),
     },
     unidadeOrgao: {
       ufSigla,

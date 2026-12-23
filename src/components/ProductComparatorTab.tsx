@@ -183,13 +183,19 @@ export default function ProductComparatorTab({ activeEdital }: ProductComparator
         setExpandedResults({ [resList[0].originalName]: true });
       }
 
-      // Save to Supabase in real-time
-      saveComparadorProdutoToSupabase({
+      // Save to Supabase with confirmation
+      const saveRes = await saveComparadorProdutoToSupabase({
         edital_id: selectedEditalId || "manual",
         especificacoes_exigidas: requiredSpecs,
         candidatos: candidateModels,
         dados_comparacao: { results: resList }
-      }).catch(e => console.warn("Erro ao salvar comparador no Supabase:", e));
+      });
+      if (!saveRes.success) {
+        setGeneralError(
+          saveRes.message ||
+            "A comparação foi exibida abaixo, mas falhou ao salvar no banco de dados Supabase."
+        );
+      }
     } catch (err: any) {
       setGeneralError(formatAiError(err));
     } finally {

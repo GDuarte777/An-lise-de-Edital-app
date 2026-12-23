@@ -10,6 +10,10 @@ import JSZip from "jszip";
 import { jsPDF } from "jspdf";
 import { CompanyData, EditalAnalysis } from "../types";
 import { normalizarUf } from "./tributosEstado";
+import {
+  fetchRadarAutopilotKitsFromSupabase,
+  saveRadarAutopilotKitToSupabase,
+} from "./supabaseClient";
 
 // ═══════════════════════════════════════════════════════════════════════
 // 1. CATÁLOGO PRÓPRIO DE FORNECEDORES (CSV / XLSX + MANUAL)
@@ -1582,6 +1586,75 @@ export function carregarKitsPrePreparados(): Record<string, KitPrePreparadoDispu
   }
 }
 
+const AUTOPILOT_KITS_MIGRADOS_KEY = "aip_autopilot_kits_migrados_v1";
+
+export async function sincronizarKitsAutopilotComSupabase(): Promise<{
+  ok: boolean;
+  kits: Record<string, KitPrePreparadoDisputa>;
+  migrados: number;
+  error?: string;
+}> {
+  const locais = carregarKitsPrePreparados();
+  const resp = await fetchRadarAutopilotKitsFromSupabase();
+  if (!resp.ok) {
+    return { ok: false, kits: locais, migrados: 0, error: resp.error };
+  }
+
+  const userId = String(resp.userId || "anon");
+  const servidorMap: Record<string, KitPrePreparadoDisputa> = {};
+  for (const [id, rawKit] of Object.entries(resp.kits || {})) {
+    if (rawKit && typeof rawKit === "object") {
+      servidorMap[id] = rawKit as KitPrePreparadoDisputa;
+    }
+  }
+
+  let marcadores: Record<string, string> = {};
+  try {
+    const raw = localStorage.getItem(AUTOPILOT_KITS_MIGRADOS_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === "object") marcadores = parsed;
+  } catch {
+    marcadores = {};
+  }
+
+  // Migra kits legados do navegador 1x por usuário+disputa sem duplicar
+  let migrados = 0;
+  const idsProcessados = new Set<string>();
+  for (const kitLocal of Object.values(locais)) {
+    const canonicalId = String(kitLocal?.disputaId || "").trim();
+    if (!canonicalId || idsProcessados.has(canonicalId)) continue;
+    idsProcessados.add(canonicalId);
+
+    const chave = `${userId}::${canonicalId}`;
+    if (servidorMap[canonicalId]) {
+      if (!marcadores[chave]) marcadores[chave] = new Date().toISOString();
+      continue;
+    }
+    if (marcadores[chave]) continue;
+
+    const saved = await saveRadarAutopilotKitToSupabase(
+      canonicalId,
+      kitLocal as unknown as Record<string, any>
+    );
+    if (saved.ok) {
+      migrados += 1;
+      marcadores[chave] = new Date().toISOString();
+      servidorMap[canonicalId] = kitLocal;
+    }
+  }
+
+  try {
+    localStorage.setItem(AUTOPILOT_KITS_MIGRADOS_KEY, JSON.stringify(marcadores));
+    localStorage.setItem(AUTOPILOT_KITS_STORAGE_KEY, JSON.stringify(servidorMap));
+  } catch {
+    // ignore quota errors
+  }
+  if (typeof window !== "undefined") {
+    queueMicrotask(() => window.dispatchEvent(new Event("aip_autopilot_kits_updated")));
+  }
+  return { ok: true, kits: servidorMap, migrados };
+}
+
 export function salvarKitPrePreparado(
   kit: KitPrePreparadoDisputa,
   chavesExtras: string[] = []
@@ -1604,6 +1677,20 @@ export function salvarKitPrePreparado(
     if (typeof window !== "undefined") {
       queueMicrotask(() => window.dispatchEvent(new Event("aip_autopilot_kits_updated")));
     }
+    void saveRadarAutopilotKitToSupabase(
+      kit.disputaId,
+      kit as unknown as Record<string, any>
+    )
+      .then((res) => {
+        if (!res.ok && typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("aip_autopilot_sync_error", {
+              detail: { error: res.error || "Falha ao salvar kit pré-preparado no Supabase." },
+            })
+          );
+        }
+      })
+      .catch(() => {});
   } catch {
     // ignore storage errors
   }
@@ -1656,6 +1743,20 @@ export function atualizarItemChecklistKit(
     if (typeof window !== "undefined") {
       queueMicrotask(() => window.dispatchEvent(new Event("aip_autopilot_kits_updated")));
     }
+    void saveRadarAutopilotKitToSupabase(
+      atualizado.disputaId,
+      atualizado as unknown as Record<string, any>
+    )
+      .then((res) => {
+        if (!res.ok && typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("aip_autopilot_sync_error", {
+              detail: { error: res.error || "Falha ao atualizar checklist do kit no Supabase." },
+            })
+          );
+        }
+      })
+      .catch(() => {});
   } catch {
     // ignore
   }

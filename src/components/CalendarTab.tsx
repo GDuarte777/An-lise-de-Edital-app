@@ -43,6 +43,7 @@ import {
   buscarKitPrePreparado,
   gerarKitPrePreparado,
   salvarKitPrePreparado,
+  sincronizarKitsAutopilotComSupabase,
   type KitPrePreparadoDisputa,
 } from "../utils/autopilotIntelligence";
 import { baixarIcsDeDisputas, contarDisputasExportaveis } from "../utils/icsExport";
@@ -234,6 +235,7 @@ export default function CalendarTab({
           }
         })
         .catch(() => {});
+      void sincronizarKitsAutopilotComSupabase().catch(() => {});
     };
     syncCotacoesServidor();
     window.addEventListener("focus", syncCotacoesServidor);
@@ -243,10 +245,17 @@ export default function CalendarTab({
       "cotacoes_manuais_disputas",
       () => syncCotacoesServidor()
     );
+    const unsubscribeKits = subscribeToSupabaseTable(
+      "radar_autopilot_kits",
+      () => {
+        void sincronizarKitsAutopilotComSupabase().catch(() => {});
+      }
+    );
 
     return () => {
       ativo = false;
       unsubscribeCotacoes();
+      unsubscribeKits();
       window.removeEventListener("focus", syncCotacoesServidor);
       window.removeEventListener("aip_sync_disputas", syncCotacoesServidor);
       window.removeEventListener(COTACOES_MANUAIS_EVENT, syncCotacoesLocais);

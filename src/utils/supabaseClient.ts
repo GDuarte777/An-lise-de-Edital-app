@@ -722,6 +722,7 @@ function mapearLinhaCertidaoSupabase(item: any) {
     fileMimeType: item.file_mime_type || undefined,
     documentMatchesRow: item.document_matches_row,
     validationFeedback: item.validation_feedback || "",
+    position: typeof item.position === "number" ? item.position : undefined,
   };
 }
 
@@ -795,12 +796,11 @@ export async function fetchCertificatesFromSupabase(): Promise<any[]> {
 export async function saveCertificateToSupabase(item: any): Promise<{ success: boolean; message: string }> {
   const client = getSupabaseClient();
   if (!client) return { success: false, message: "Supabase não configurado." };
-  if (isTableMissing("certidoes_fiscais")) return { success: false, message: "Tabela certidoes_fiscais ausente." };
   try {
     const { userId } = await getActiveSessionContext();
     if (!userId) return { success: false, message: "Usuário não autenticado." };
 
-    const record = {
+    const record: Record<string, any> = {
       id: item.id,
       user_id: userId,
       name: item.name || "Certidão",
@@ -816,19 +816,29 @@ export async function saveCertificateToSupabase(item: any): Promise<{ success: b
       validation_feedback: item.validationFeedback || "",
       updated_at: new Date().toISOString()
     };
+    if (typeof item.position === "number" && Number.isFinite(item.position)) {
+      record.position = Math.max(0, Math.round(item.position));
+    }
 
-    const { error } = await client
+    let { error } = await client
       .from("certidoes_fiscais")
       .upsert([record], { onConflict: "id" });
+
+    if (error && record.position !== undefined && /position|column/i.test(String(error.message || ""))) {
+      delete record.position;
+      const retry = await client.from("certidoes_fiscais").upsert([record], { onConflict: "id" });
+      error = retry.error;
+    }
 
     if (error) {
       if (isTableMissingError(error)) markTableMissing("certidoes_fiscais");
       throw error;
     }
+    missingTablesCache.delete("certidoes_fiscais");
     return { success: true, message: "Certidão salva com sucesso no Supabase!" };
   } catch (err: any) {
     console.warn("saveCertificateToSupabase error:", err?.message || err);
-    return { success: false, message: err.message };
+    return { success: false, message: err?.message || "Erro ao salvar certidão no Supabase." };
   }
 }
 
@@ -1348,6 +1358,18 @@ export function mapDisputaFromDb(item: any) {
       : undefined;
   const verificado = dbVerificado !== undefined ? dbVerificado : verificadas.has(id);
 
+  const dbAnalisado =
+    typeof item.analisado_por_ia === "boolean"
+      ? item.analisado_por_ia
+      : typeof item.analisadoPorIA === "boolean"
+        ? item.analisadoPorIA
+        : undefined;
+  const dbNivelRisco = String(item.nivel_risco_armadilhas || item.nivelRiscoArmadilhas || "").trim();
+  const nivelRiscoArmadilhas =
+    dbNivelRisco === "alto" || dbNivelRisco === "medio" || dbNivelRisco === "baixo"
+      ? (dbNivelRisco as "baixo" | "medio" | "alto")
+      : undefined;
+
   return {
     id,
     orgao: item.orgao || item.orgao_comprador || "",
@@ -1365,7 +1387,11 @@ export function mapDisputaFromDb(item: any) {
     observacoes: item.observacoes || "",
     linkPNCP: item.link_pncp || item.linkPNCP || "",
     noCalendario,
-    verificado
+    verificado,
+    analisadoPorIA: dbAnalisado,
+    nivelRiscoArmadilhas,
+    armadilhasResumo: String(item.armadilhas_resumo || item.armadilhasResumo || "").trim() || undefined,
+    autopilotDisputaId: String(item.autopilot_disputa_id || item.autopilotDisputaId || "").trim() || undefined,
   };
 }
 
@@ -1379,9 +1405,6 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
   }
   const client = getSupabaseClient();
   if (!client) return { success: false, message: "Supabase não configurado." };
-  if (isTableMissing("planilhas_disputas")) {
-    return { success: false, message: "Tabela planilhas_disputas não existe no Supabase (utilizando armazenamento local seguro)." };
-  }
 
   try {
     const user = await getActiveUser();
@@ -1420,10 +1443,16 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
       status: String(item.status || "Agendada").trim(),
       observacoes: String(item.observacoes || "").trim(),
       link_pncp: String(item.linkPNCP || "").trim(),
+      no_calendario: item.noCalendario !== false,
+      verificado: Boolean(item.verificado),
+      analisado_por_ia: Boolean(item.analisadoPorIA),
+      nivel_risco_armadilhas: String(item.nivelRiscoArmadilhas || "").trim(),
+      armadilhas_resumo: String(item.armadilhasResumo || "").trim(),
+      autopilot_disputa_id: String(item.autopilotDisputaId || "").trim(),
       updated_at: new Date().toISOString()
     };
 
-    // Attempt 1: Full upsert
+    // Attempt 1: Full upsert (incluindo colunas de flags sincronizadas)
     let { error } = await client
       .from("planilhas_disputas")
       .upsert([record], { onConflict: "id" });
@@ -1434,9 +1463,22 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
       return { success: false, message: "Tabela planilhas_disputas não criada no banco." };
     }
 
-    // Attempt 2: Retry without link_pncp if column missing in DB schema
-    if (error && (error.message.includes("link_pncp") || error.message.includes("column"))) {
-      delete record.link_pncp;
+    // Attempt 2: Retry removing newly-added optional columns if DB migration wasn't executed yet
+    if (error && /column|no_calendario|verificado|analisado_por_ia|nivel_risco_armadilhas|armadilhas_resumo|autopilot_disputa_id|link_pncp/i.test(String(error.message || ""))) {
+      const optionalCols = [
+        "no_calendario",
+        "verificado",
+        "analisado_por_ia",
+        "nivel_risco_armadilhas",
+        "armadilhas_resumo",
+        "autopilot_disputa_id",
+      ];
+      for (const col of optionalCols) {
+        delete record[col];
+      }
+      if (/link_pncp/i.test(String(error.message || ""))) {
+        delete record.link_pncp;
+      }
       const res = await client.from("planilhas_disputas").upsert([record], { onConflict: "id" });
       error = res.error;
     }
@@ -1463,6 +1505,7 @@ export async function saveDisputaToSupabase(item: any): Promise<{ success: boole
       }
       return { success: false, message: error.message };
     }
+    missingTablesCache.delete("planilhas_disputas");
     return { success: true, message: "Disputa salva com sucesso no Supabase!" };
   } catch (err: any) {
     if (isTableMissingError(err)) {
@@ -1824,7 +1867,28 @@ export async function saveComparadorProdutoToSupabase(item: any): Promise<{ succ
     return { success: true, message: "Comparação salva no Supabase!" };
   } catch (err: any) {
     console.warn("saveComparadorProdutoToSupabase error:", err?.message || err);
-    return { success: false, message: err.message };
+    return { success: false, message: err?.message || "Erro ao salvar comparação no Supabase." };
+  }
+}
+
+export async function deleteComparadorProdutoFromSupabase(id: string): Promise<{ success: boolean; message: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { success: false, message: "Supabase não configurado." };
+  try {
+    const user = await getActiveUser();
+    const guestId = getGuestUserId();
+    const userId = user?.id || guestId;
+    const { error } = await client
+      .from("comparador_produtos")
+      .delete()
+      .eq("id", id)
+      .or(`user_id.eq.${userId},user_id.eq.${guestId},user_id.is.null`);
+    if (error) {
+      return { success: false, message: error.message || "Erro ao excluir comparação no Supabase." };
+    }
+    return { success: true, message: "Comparação excluída no Supabase!" };
+  } catch (err: any) {
+    return { success: false, message: err?.message || "Erro ao excluir comparação no Supabase." };
   }
 }
 
@@ -2113,8 +2177,22 @@ create table if not exists public.planilhas_disputas (
   status text default 'Agendada',
   observacoes text default '',
   link_pncp text default '',
+  no_calendario boolean not null default true,
+  verificado boolean not null default false,
+  analisado_por_ia boolean not null default false,
+  nivel_risco_armadilhas text not null default '',
+  armadilhas_resumo text not null default '',
+  autopilot_disputa_id text not null default '',
   updated_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
+
+alter table public.planilhas_disputas
+  add column if not exists no_calendario boolean not null default true,
+  add column if not exists verificado boolean not null default false,
+  add column if not exists analisado_por_ia boolean not null default false,
+  add column if not exists nivel_risco_armadilhas text not null default '',
+  add column if not exists armadilhas_resumo text not null default '',
+  add column if not exists autopilot_disputa_id text not null default '';
 
 -- 2b. Tabela de Tipos de Status de Disputas do Usuário (Kanban)
 create table if not exists public.status_disputas_usuario (
@@ -2157,9 +2235,13 @@ create table if not exists public.certidoes_fiscais (
   status text default 'Regular',
   expiration_date text default '',
   file_url text default '',
+  position integer not null default 0,
   metadata jsonb default '{}'::jsonb,
   updated_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
+
+alter table public.certidoes_fiscais
+  add column if not exists position integer not null default 0;
 
 -- 6. Tabela de Concorrentes Auditados
 create table if not exists public.historico_concorrentes (
@@ -2312,7 +2394,56 @@ create index if not exists cotacoes_manuais_disputas_user_updated_idx
 create index if not exists cotacoes_manuais_disputas_disputa_idx
   on public.cotacoes_manuais_disputas (disputa_id);
 
--- 14. Habilitar RLS e Políticas Permissivas para Aplicação e Usuários
+-- 13d. Disputas salvas (favoritos) no Radar de Oportunidades
+create table if not exists public.disputas_salvas_radar (
+  user_id text not null,
+  numero_controle_pncp text not null,
+  dados jsonb not null default '{}'::jsonb,
+  salvo_em text not null default '',
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  primary key (user_id, numero_controle_pncp)
+);
+
+create index if not exists disputas_salvas_radar_user_salvo_idx
+  on public.disputas_salvas_radar (user_id, salvo_em desc);
+
+-- 13e. Estado do Radar Autopilot (configurações, fornecedores e oportunidades)
+create table if not exists public.radar_autopilot_estado (
+  user_id text primary key,
+  config jsonb not null default '{}'::jsonb,
+  resultados jsonb not null default '[]'::jsonb,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+-- 13f. Kits pré-preparados do Radar Autopilot por disputa
+create table if not exists public.radar_autopilot_kits (
+  user_id text not null,
+  disputa_id text not null,
+  dados jsonb not null default '{}'::jsonb,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  primary key (user_id, disputa_id)
+);
+
+create index if not exists radar_autopilot_kits_user_updated_idx
+  on public.radar_autopilot_kits (user_id, updated_at desc);
+
+-- 13g. Modelos personalizados do Criador de Documentos
+create table if not exists public.modelos_documentos_usuario (
+  id text not null,
+  user_id text not null,
+  title text not null default '',
+  category text not null default 'declaracoes',
+  description text not null default '',
+  badge_text text not null default 'Modelo Personalizado',
+  default_markdown text not null default '',
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  primary key (user_id, id)
+);
+
+create index if not exists modelos_documentos_usuario_user_updated_idx
+  on public.modelos_documentos_usuario (user_id, updated_at desc);
+
+-- 14. Habilitar RLS e Políticas Estritas por Usuário
 alter table public.status_disputas_usuario enable row level security;
 alter table public.planilhas_disputas enable row level security;
 alter table public.editais_analisados enable row level security;
@@ -2328,6 +2459,10 @@ alter table public.lancebot_config enable row level security;
 alter table public.pastas_notas enable row level security;
 alter table public.notas_bloco enable row level security;
 alter table public.cotacoes_manuais_disputas enable row level security;
+alter table public.disputas_salvas_radar enable row level security;
+alter table public.radar_autopilot_estado enable row level security;
+alter table public.radar_autopilot_kits enable row level security;
+alter table public.modelos_documentos_usuario enable row level security;
 
 -- Políticas de Acesso
 -- ⚠️ Cada linha pertence a um usuário e só pode ser lida/escrita por ele.
@@ -2421,6 +2556,26 @@ create policy "Acesso proprio notas_bloco" on public.notas_bloco
 
 drop policy if exists "Acesso proprio cotacoes_manuais_disputas" on public.cotacoes_manuais_disputas;
 create policy "Acesso proprio cotacoes_manuais_disputas" on public.cotacoes_manuais_disputas
+  for all using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "Acesso proprio disputas_salvas_radar" on public.disputas_salvas_radar;
+create policy "Acesso proprio disputas_salvas_radar" on public.disputas_salvas_radar
+  for all using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "Acesso proprio radar_autopilot_estado" on public.radar_autopilot_estado;
+create policy "Acesso proprio radar_autopilot_estado" on public.radar_autopilot_estado
+  for all using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "Acesso proprio radar_autopilot_kits" on public.radar_autopilot_kits;
+create policy "Acesso proprio radar_autopilot_kits" on public.radar_autopilot_kits
+  for all using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "Acesso proprio modelos_documentos_usuario" on public.modelos_documentos_usuario;
+create policy "Acesso proprio modelos_documentos_usuario" on public.modelos_documentos_usuario
   for all using (auth.uid()::text = user_id::text)
   with check (auth.uid()::text = user_id::text);
 `;
@@ -2753,24 +2908,41 @@ export async function saveCompanyDataToSupabase(companyData: any): Promise<{ suc
 }
 
 // Disputas salvas no Radar de Oportunidades (para analisar depois)
-export async function fetchDisputasSalvasRadarFromSupabase(): Promise<{ ok: boolean; rows: any[] }> {
+export async function fetchDisputasSalvasRadarFromSupabase(): Promise<{
+  ok: boolean;
+  rows: any[];
+  userId?: string;
+  tableMissing?: boolean;
+  error?: string;
+}> {
   const client = getSupabaseClient();
-  if (!client || isTableMissing("disputas_salvas_radar")) return { ok: false, rows: [] };
+  if (!client) return { ok: false, rows: [], error: "Supabase não configurado." };
   try {
-    const user = await getActiveUser();
-    if (!user) return { ok: false, rows: [] };
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, rows: [], error: "Usuário não autenticado." };
     const { data, error } = await client
       .from("disputas_salvas_radar")
       .select("numero_controle_pncp, dados, salvo_em")
-      .eq("user_id", user.id)
+      .eq("user_id", identity.id)
       .order("salvo_em", { ascending: false });
 
     if (error) {
-      if (isTableMissingError(error)) {
+      const tableMissing = isTableMissingError(error);
+      if (tableMissing) {
         markTableMissing("disputas_salvas_radar");
       }
-      return { ok: false, rows: [] };
+      return {
+        ok: false,
+        rows: [],
+        userId: identity.id,
+        tableMissing,
+        error: tableMissing
+          ? "Tabela public.disputas_salvas_radar não encontrada no Supabase. Execute o SQL de migração."
+          : error.message || "Falha ao carregar favoritos do Radar.",
+      };
     }
+
+    missingTablesCache.delete("disputas_salvas_radar");
 
     const rows = (data || [])
       .map((row: any) => {
@@ -2784,12 +2956,62 @@ export async function fetchDisputasSalvasRadarFromSupabase(): Promise<{ ok: bool
       })
       .filter(Boolean);
 
-    return { ok: true, rows };
+    return { ok: true, rows, userId: identity.id };
   } catch (err: any) {
-    if (isTableMissingError(err)) {
+    const tableMissing = isTableMissingError(err);
+    if (tableMissing) {
       markTableMissing("disputas_salvas_radar");
     }
-    return { ok: false, rows: [] };
+    return {
+      ok: false,
+      rows: [],
+      tableMissing,
+      error: err?.message || "Falha de conexão ao carregar favoritos do Radar.",
+    };
+  }
+}
+
+export async function saveDisputaSalvaRadarDetalhado(
+  numeroControlePNCP: string,
+  dados: Record<string, any>,
+  salvoEm: string
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+    const { error } = await client
+      .from("disputas_salvas_radar")
+      .upsert(
+        [
+          {
+            user_id: identity.id,
+            numero_controle_pncp: numeroControlePNCP,
+            dados,
+            salvo_em: salvoEm,
+            updated_at: new Date().toISOString(),
+          },
+        ],
+        { onConflict: "user_id,numero_controle_pncp" }
+      );
+    if (error) {
+      const tableMissing = isTableMissingError(error);
+      if (tableMissing) markTableMissing("disputas_salvas_radar");
+      return {
+        ok: false,
+        tableMissing,
+        error: tableMissing
+          ? "Tabela public.disputas_salvas_radar não existe no Supabase. Execute o SQL de migração."
+          : error.message || "Falha ao salvar favorito no Supabase.",
+      };
+    }
+    missingTablesCache.delete("disputas_salvas_radar");
+    return { ok: true };
+  } catch (err: any) {
+    const tableMissing = isTableMissingError(err);
+    if (tableMissing) markTableMissing("disputas_salvas_radar");
+    return { ok: false, tableMissing, error: err?.message || "Falha de conexão ao salvar favorito." };
   }
 }
 
@@ -2798,63 +3020,46 @@ export async function saveDisputaSalvaRadarToSupabase(
   dados: Record<string, any>,
   salvoEm: string
 ): Promise<boolean> {
+  const res = await saveDisputaSalvaRadarDetalhado(numeroControlePNCP, dados, salvoEm);
+  return res.ok;
+}
+
+export async function deleteDisputaSalvaRadarDetalhado(
+  numeroControlePNCP: string
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
   const client = getSupabaseClient();
-  if (!client || isTableMissing("disputas_salvas_radar")) return false;
+  if (!client) return { ok: false, error: "Supabase não configurado." };
   try {
-    const user = await getActiveUser();
-    if (!user) return false;
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
     const { error } = await client
       .from("disputas_salvas_radar")
-      .upsert(
-        [
-          {
-            user_id: user.id,
-            numero_controle_pncp: numeroControlePNCP,
-            dados,
-            salvo_em: salvoEm,
-          },
-        ],
-        { onConflict: "user_id,numero_controle_pncp" }
-      );
+      .delete()
+      .eq("user_id", identity.id)
+      .eq("numero_controle_pncp", numeroControlePNCP);
     if (error) {
-      if (isTableMissingError(error)) {
-        markTableMissing("disputas_salvas_radar");
-      }
-      return false;
+      const tableMissing = isTableMissingError(error);
+      if (tableMissing) markTableMissing("disputas_salvas_radar");
+      return {
+        ok: false,
+        tableMissing,
+        error: tableMissing
+          ? "Tabela public.disputas_salvas_radar não existe no Supabase. Execute o SQL de migração."
+          : error.message || "Falha ao remover favorito no Supabase.",
+      };
     }
-    return true;
+    missingTablesCache.delete("disputas_salvas_radar");
+    return { ok: true };
   } catch (err: any) {
-    if (isTableMissingError(err)) {
-      markTableMissing("disputas_salvas_radar");
-    }
-    return false;
+    const tableMissing = isTableMissingError(err);
+    if (tableMissing) markTableMissing("disputas_salvas_radar");
+    return { ok: false, tableMissing, error: err?.message || "Falha de conexão ao remover favorito." };
   }
 }
 
 export async function deleteDisputaSalvaRadarFromSupabase(numeroControlePNCP: string): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client || isTableMissing("disputas_salvas_radar")) return false;
-  try {
-    const user = await getActiveUser();
-    if (!user) return false;
-    const { error } = await client
-      .from("disputas_salvas_radar")
-      .delete()
-      .eq("user_id", user.id)
-      .eq("numero_controle_pncp", numeroControlePNCP);
-    if (error) {
-      if (isTableMissingError(error)) {
-        markTableMissing("disputas_salvas_radar");
-      }
-      return false;
-    }
-    return true;
-  } catch (err: any) {
-    if (isTableMissingError(err)) {
-      markTableMissing("disputas_salvas_radar");
-    }
-    return false;
-  }
+  const res = await deleteDisputaSalvaRadarDetalhado(numeroControlePNCP);
+  return res.ok;
 }
 
 // 15. Cotações Manuais por Disputa (cotacoes_manuais_disputas)
@@ -3174,6 +3379,386 @@ export async function deleteCotacaoManualFromSupabase(disputaId: string): Promis
     };
   }
 }
+
+function formatarErroTabelaGenerica(
+  tabela: string,
+  error: any
+): { tableMissing: boolean; message: string } {
+  if (isTableMissingError(error)) {
+    return {
+      tableMissing: true,
+      message: `Tabela public.${tabela} não encontrada no Supabase. Execute o SQL de migração no SQL Editor do Supabase e tente novamente.`,
+    };
+  }
+  const msg = String(error?.message || error || "Erro de comunicação com o Supabase.");
+  if (/row-level security|permission denied|42501/i.test(msg)) {
+    return {
+      tableMissing: false,
+      message: `Permissão negada pelo Supabase (RLS) em public.${tabela}. Verifique se você está logado na sua conta e se a política RLS foi aplicada.`,
+    };
+  }
+  return { tableMissing: false, message: msg };
+}
+
+// 16. Radar Autopilot — Estado (config + resultados) e Kits Pré-Preparados
+export async function fetchRadarAutopilotEstadoFromSupabase(): Promise<{
+  ok: boolean;
+  exists: boolean;
+  userId?: string;
+  config?: Record<string, any> | null;
+  resultados?: any[] | null;
+  updatedAt?: string;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, exists: false, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, exists: false, error: "Usuário não autenticado." };
+
+    const { data, error } = await client
+      .from("radar_autopilot_estado")
+      .select("config, resultados, updated_at")
+      .eq("user_id", identity.id)
+      .maybeSingle();
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("radar_autopilot_estado", error);
+      if (info.tableMissing) markTableMissing("radar_autopilot_estado");
+      return {
+        ok: false,
+        exists: false,
+        userId: identity.id,
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("radar_autopilot_estado");
+    if (!data) {
+      return { ok: true, exists: false, userId: identity.id, config: null, resultados: null };
+    }
+    return {
+      ok: true,
+      exists: true,
+      userId: identity.id,
+      config: data.config && typeof data.config === "object" ? data.config : null,
+      resultados: Array.isArray(data.resultados) ? data.resultados : [],
+      updatedAt: String(data.updated_at || ""),
+    };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("radar_autopilot_estado", err);
+    if (info.tableMissing) markTableMissing("radar_autopilot_estado");
+    return { ok: false, exists: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function saveRadarAutopilotEstadoToSupabase(payload: {
+  config?: Record<string, any>;
+  resultados?: any[];
+}): Promise<{ ok: boolean; updatedAt?: string; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+
+    const updatedAt = new Date().toISOString();
+    const record: Record<string, any> = {
+      user_id: identity.id,
+      updated_at: updatedAt,
+    };
+    if (payload.config !== undefined) record.config = payload.config;
+    if (payload.resultados !== undefined) record.resultados = payload.resultados;
+
+    const { error } = await client
+      .from("radar_autopilot_estado")
+      .upsert([record], { onConflict: "user_id" });
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("radar_autopilot_estado", error);
+      if (info.tableMissing) markTableMissing("radar_autopilot_estado");
+      return { ok: false, tableMissing: info.tableMissing, error: info.message };
+    }
+
+    missingTablesCache.delete("radar_autopilot_estado");
+    return { ok: true, updatedAt };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("radar_autopilot_estado", err);
+    if (info.tableMissing) markTableMissing("radar_autopilot_estado");
+    return { ok: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function fetchRadarAutopilotKitsFromSupabase(): Promise<{
+  ok: boolean;
+  userId?: string;
+  kits: Record<string, any>;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, kits: {}, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, kits: {}, error: "Usuário não autenticado." };
+
+    const { data, error } = await client
+      .from("radar_autopilot_kits")
+      .select("disputa_id, dados, updated_at")
+      .eq("user_id", identity.id)
+      .order("updated_at", { ascending: false });
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("radar_autopilot_kits", error);
+      if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+      return {
+        ok: false,
+        userId: identity.id,
+        kits: {},
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("radar_autopilot_kits");
+    const kits: Record<string, any> = {};
+    for (const row of data || []) {
+      const disputaId = String(row?.disputa_id || "").trim();
+      if (disputaId && row?.dados && typeof row.dados === "object") {
+        kits[disputaId] = row.dados;
+      }
+    }
+    return { ok: true, userId: identity.id, kits };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("radar_autopilot_kits", err);
+    if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+    return { ok: false, kits: {}, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function saveRadarAutopilotKitToSupabase(
+  disputaId: string,
+  dados: Record<string, any>
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  const cleanId = String(disputaId || "").trim();
+  if (!cleanId) return { ok: false, error: "ID da disputa ausente para salvar o kit." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+
+    const { error } = await client.from("radar_autopilot_kits").upsert(
+      [
+        {
+          user_id: identity.id,
+          disputa_id: cleanId,
+          dados,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: "user_id,disputa_id" }
+    );
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("radar_autopilot_kits", error);
+      if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+      return { ok: false, tableMissing: info.tableMissing, error: info.message };
+    }
+    missingTablesCache.delete("radar_autopilot_kits");
+    return { ok: true };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("radar_autopilot_kits", err);
+    if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+    return { ok: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function deleteRadarAutopilotKitFromSupabase(
+  disputaId: string
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  const cleanId = String(disputaId || "").trim();
+  if (!cleanId) return { ok: true };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+
+    const { error } = await client
+      .from("radar_autopilot_kits")
+      .delete()
+      .eq("user_id", identity.id)
+      .eq("disputa_id", cleanId);
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("radar_autopilot_kits", error);
+      if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+      return { ok: false, tableMissing: info.tableMissing, error: info.message };
+    }
+    missingTablesCache.delete("radar_autopilot_kits");
+    return { ok: true };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("radar_autopilot_kits", err);
+    if (info.tableMissing) markTableMissing("radar_autopilot_kits");
+    return { ok: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+// 17. Modelos Personalizados de Documentos (modelos_documentos_usuario)
+export interface ModeloDocumentoSupabaseRow {
+  id: string;
+  title: string;
+  category: "declaracoes" | "propostas" | "recursos" | "procuracoes_atestados" | "personalizados";
+  description: string;
+  badgeText: string;
+  defaultMarkdown: string;
+  isCustom: true;
+  updatedAt: string;
+}
+
+export async function fetchModelosDocumentosFromSupabase(): Promise<{
+  ok: boolean;
+  userId?: string;
+  rows: ModeloDocumentoSupabaseRow[];
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, rows: [], error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, rows: [], error: "Usuário não autenticado." };
+
+    const { data, error } = await client
+      .from("modelos_documentos_usuario")
+      .select("id, title, category, description, badge_text, default_markdown, updated_at")
+      .eq("user_id", identity.id)
+      .order("updated_at", { ascending: false });
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("modelos_documentos_usuario", error);
+      if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+      return {
+        ok: false,
+        userId: identity.id,
+        rows: [],
+        tableMissing: info.tableMissing,
+        error: info.message,
+      };
+    }
+
+    missingTablesCache.delete("modelos_documentos_usuario");
+    const validCategories = new Set([
+      "declaracoes",
+      "propostas",
+      "recursos",
+      "procuracoes_atestados",
+      "personalizados",
+    ]);
+    const rows: ModeloDocumentoSupabaseRow[] = (data || [])
+      .filter((r: any) => r?.id && r?.title)
+      .map((r: any) => ({
+        id: String(r.id),
+        title: String(r.title),
+        category: validCategories.has(r.category)
+          ? (r.category as
+              | "declaracoes"
+              | "propostas"
+              | "recursos"
+              | "procuracoes_atestados"
+              | "personalizados")
+          : "personalizados",
+        description: String(r.description || ""),
+        badgeText: String(r.badge_text || "Modelo Personalizado"),
+        defaultMarkdown: String(r.default_markdown || ""),
+        isCustom: true,
+        updatedAt: String(r.updated_at || ""),
+      }));
+
+    return { ok: true, userId: identity.id, rows };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("modelos_documentos_usuario", err);
+    if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+    return { ok: false, rows: [], tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function saveModeloDocumentoToSupabase(modelo: {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  badgeText?: string;
+  defaultMarkdown: string;
+}): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+
+    const { error } = await client.from("modelos_documentos_usuario").upsert(
+      [
+        {
+          id: String(modelo.id),
+          user_id: identity.id,
+          title: String(modelo.title || "Modelo Personalizado"),
+          category: String(modelo.category || "declaracoes"),
+          description: String(modelo.description || ""),
+          badge_text: String(modelo.badgeText || "Modelo Personalizado"),
+          default_markdown: String(modelo.defaultMarkdown || ""),
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: "user_id,id" }
+    );
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("modelos_documentos_usuario", error);
+      if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+      return { ok: false, tableMissing: info.tableMissing, error: info.message };
+    }
+    missingTablesCache.delete("modelos_documentos_usuario");
+    return { ok: true };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("modelos_documentos_usuario", err);
+    if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+    return { ok: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
+export async function deleteModeloDocumentoFromSupabase(
+  id: string
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: "Supabase não configurado." };
+  try {
+    const identity = await getActiveUserIdentity();
+    if (!identity) return { ok: false, error: "Usuário não autenticado." };
+
+    const { error } = await client
+      .from("modelos_documentos_usuario")
+      .delete()
+      .eq("user_id", identity.id)
+      .eq("id", String(id));
+
+    if (error) {
+      const info = formatarErroTabelaGenerica("modelos_documentos_usuario", error);
+      if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+      return { ok: false, tableMissing: info.tableMissing, error: info.message };
+    }
+    missingTablesCache.delete("modelos_documentos_usuario");
+    return { ok: true };
+  } catch (err: any) {
+    const info = formatarErroTabelaGenerica("modelos_documentos_usuario", err);
+    if (info.tableMissing) markTableMissing("modelos_documentos_usuario");
+    return { ok: false, tableMissing: info.tableMissing, error: info.message };
+  }
+}
+
 
 
 

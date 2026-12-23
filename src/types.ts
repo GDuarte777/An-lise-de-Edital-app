@@ -22,6 +22,7 @@ export interface Certificate {
   fileMimeType?: string;
   documentMatchesRow?: boolean;
   validationFeedback?: string;
+  position?: number;
 }
 
 export interface EditalAnalysis {

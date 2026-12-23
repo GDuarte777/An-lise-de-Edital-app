@@ -72,7 +72,9 @@ import {
   extrairNomeCanalDeUrl,
   gerarKitPrePreparado,
   salvarKitPrePreparado,
+  sincronizarKitsAutopilotComSupabase,
 } from "../utils/autopilotIntelligence";
+import { subscribeToSupabaseTable } from "../utils/supabaseClient";
 import {
   type AutopilotConfig,
   type AutopilotDisputaResultado,
@@ -95,6 +97,7 @@ import {
   recalcularDisputaPorOferta,
   salvarConfigAutopilot,
   salvarResultadosAutopilot,
+  sincronizarAutopilotComSupabase,
   sincronizarResultadosDoServidorAutopilot,
   verificarEDispararAgendamentoAutopilot,
 } from "../utils/radarAutopilot";
@@ -278,6 +281,7 @@ export default function RadarAutopilotTab({
   const [ufBusca, setUfBusca] = useState("");
   const [fonteBusca, setFonteBusca] = useState("");
   const [agoraRelogio, setAgoraRelogio] = useState(() => new Date());
+  const [erroSyncSupabase, setErroSyncSupabase] = useState<string | null>(null);
   const dropdownContainerRef = useRef<HTMLDivElement>(null);
 
   const atualizarConfig = (updater: (prev: AutopilotConfig) => AutopilotConfig) => {
@@ -301,12 +305,50 @@ export default function RadarAutopilotTab({
     };
     const onResultsUpdated = () => setResultados(carregarResultadosAutopilot());
 
+    const onSyncError = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ error?: string }>)?.detail;
+      setErroSyncSupabase(detail?.error ? String(detail.error) : null);
+    };
+
     window.addEventListener("aip_autopilot_config_updated", onConfigUpdated);
     window.addEventListener("aip_autopilot_results_updated", onResultsUpdated);
+    window.addEventListener("aip_autopilot_sync_error", onSyncError);
+
+    const sincronizarBanco = () => {
+      void sincronizarAutopilotComSupabase()
+        .then((res) => {
+          if (res.ok) {
+            if (res.config) {
+              configRef.current = res.config;
+              setConfig(res.config);
+            }
+            if (res.resultados) {
+              setResultados(res.resultados);
+            }
+            setErroSyncSupabase(null);
+          }
+        })
+        .catch(() => {});
+      void sincronizarKitsAutopilotComSupabase().catch(() => {});
+    };
+
+    sincronizarBanco();
+    window.addEventListener("focus", sincronizarBanco);
+    window.addEventListener("aip_sync_disputas", sincronizarBanco);
+    const unsubEstado = subscribeToSupabaseTable("radar_autopilot_estado", sincronizarBanco);
+    const unsubKits = subscribeToSupabaseTable("radar_autopilot_kits", () => {
+      void sincronizarKitsAutopilotComSupabase().catch(() => {});
+    });
+
     return () => {
       unsub();
+      unsubEstado();
+      unsubKits();
       window.removeEventListener("aip_autopilot_config_updated", onConfigUpdated);
       window.removeEventListener("aip_autopilot_results_updated", onResultsUpdated);
+      window.removeEventListener("aip_autopilot_sync_error", onSyncError);
+      window.removeEventListener("focus", sincronizarBanco);
+      window.removeEventListener("aip_sync_disputas", sincronizarBanco);
     };
   }, []);
 
@@ -924,6 +966,21 @@ export default function RadarAutopilotTab({
 
   return (
     <div className="space-y-6">
+      {erroSyncSupabase && (
+        <div
+          role="alert"
+          className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive flex items-center justify-between gap-3"
+        >
+          <span className="font-medium">{erroSyncSupabase}</span>
+          <button
+            type="button"
+            onClick={() => setErroSyncSupabase(null)}
+            className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
       {/* Banner discreto de notificação ao abrir — Execuções em Segundo Plano */}
       {notificacoesNaoLidas.length > 0 && (
         <div

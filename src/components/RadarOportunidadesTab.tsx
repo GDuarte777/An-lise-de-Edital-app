@@ -50,12 +50,33 @@ import {
 } from "../utils/capagData";
 import {
   lerDisputasSalvasLocal,
+  gravarDisputasSalvasLocal,
   alternarDisputaSalva,
-  persistirAlternanciaSalvoNaNuvem,
+  persistirAlternanciaSalvoComResultado,
   sincronizarDisputasSalvasComNuvem,
   chaveDisputaSalva,
   type DisputaSalvaRadar,
 } from "../utils/radarSalvos";
+import { subscribeToSupabaseTable } from "../utils/supabaseClient";
+import PncpFilterDropdown from "./PncpFilterDropdown";
+import {
+  PNCP_ANOS_CONTRATACAO,
+  PNCP_ESFERAS_PADRAO,
+  PNCP_MUNICIPIOS_FALLBACK,
+  PNCP_OPCOES_EMENDA_PARLAMENTAR,
+  PNCP_OPCOES_ITEM_SIGILOSO,
+  PNCP_OPCOES_NOTA_FISCAL,
+  PNCP_ORGAOS_DESTAQUE_PADRAO,
+  PNCP_PODERES_PADRAO,
+  carregarCatalogosDominioPncp,
+  carregarMunicipiosIbgePncp,
+  getCatalogosDominioPncpIniciais,
+  mesclarFacetasDinamicasPncp,
+  type CatalogosDominioPncp,
+  type FacetasDinamicasPncp,
+  type FiltroBooleanoPncp,
+  type OpcaoFiltroPncp,
+} from "../utils/pncpCatalogs";
 
 interface RadarOportunidadesTabProps {
   onSelectForAnalysis: (text: string) => void;
@@ -139,8 +160,11 @@ const ALL_MODALIDADES = [
   { id: "7", nome: "Pregão Presencial" },
   { id: "5", nome: "Concorrência Presencial" },
   { id: "1", nome: "Leilão Eletrônico" },
+  { id: "13", nome: "Leilão Presencial" },
   { id: "3", nome: "Concurso" },
-  { id: "2", nome: "Diálogo Competitivo" }
+  { id: "2", nome: "Diálogo Competitivo" },
+  { id: "11", nome: "Pré-qualificação" },
+  { id: "10", nome: "Manifestação de Interesse" }
 ];
 
 // Tabela oficial das Plataformas / Fontes integradas ao PNCP (`parametro: fontes`)
@@ -193,6 +217,38 @@ export default function RadarOportunidadesTab({
   const [valorMin, setValorMin] = useState<string>("");
   const [valorMax, setValorMax] = useState<string>("");
   const [periodDays, setPeriodDays] = useState<number>(90);
+
+  // 14 novos filtros oficiais do PNCP + Municípios IBGE (Radar Explorar)
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState<boolean>(false);
+  const [openAdvancedDropdown, setOpenAdvancedDropdown] = useState<string | null>(null);
+  const [selectedTiposInstrumento, setSelectedTiposInstrumento] = useState<string[]>([]);
+  const [selectedAnos, setSelectedAnos] = useState<string[]>([]);
+  const [selectedOrgaos, setSelectedOrgaos] = useState<string[]>([]);
+  const [selectedUnidades, setSelectedUnidades] = useState<string[]>([]);
+  const [selectedMunicipios, setSelectedMunicipios] = useState<string[]>([]);
+  const [selectedEsferas, setSelectedEsferas] = useState<string[]>([]);
+  const [selectedPoderes, setSelectedPoderes] = useState<string[]>([]);
+  const [emendaParlamentar, setEmendaParlamentar] = useState<FiltroBooleanoPncp>("");
+  const [selectedNormativos, setSelectedNormativos] = useState<string[]>([]);
+  const [selectedAmparosLegais, setSelectedAmparosLegais] = useState<string[]>([]);
+  const [selectedModosDisputa, setSelectedModosDisputa] = useState<string[]>([]);
+  const [selectedCriteriosJulgamento, setSelectedCriteriosJulgamento] = useState<string[]>([]);
+  const [selectedFornecedores, setSelectedFornecedores] = useState<string[]>([]);
+  const [itemSigiloso, setItemSigiloso] = useState<FiltroBooleanoPncp>("");
+  const [notaFiscalEletronica, setNotaFiscalEletronica] = useState<FiltroBooleanoPncp>("");
+
+  // Catálogos oficiais PNCP + IBGE + facetas dinâmicas (Órgãos, Unidades, Fornecedores)
+  const [catalogosDominio, setCatalogosDominio] = useState<CatalogosDominioPncp>(() =>
+    getCatalogosDominioPncpIniciais()
+  );
+  const [municipiosCatalogo, setMunicipiosCatalogo] = useState<OpcaoFiltroPncp[]>(PNCP_MUNICIPIOS_FALLBACK);
+  const [loadingCatalogosPncp, setLoadingCatalogosPncp] = useState<boolean>(false);
+  const [loadingMunicipiosIbge, setLoadingMunicipiosIbge] = useState<boolean>(false);
+  const [facetasDinamicas, setFacetasDinamicas] = useState<FacetasDinamicasPncp>({
+    orgaos: PNCP_ORGAOS_DESTAQUE_PADRAO,
+    unidades: [],
+    fornecedores: [],
+  });
 
   // UI & Data States
   const [radarSubTab, setRadarSubTab] = useState<"explorar" | "salvos" | "piloto_ia">("explorar");
@@ -265,15 +321,49 @@ export default function RadarOportunidadesTab({
     return unsubscribe;
   }, []);
 
+  // Hidrata tabelas oficiais de domínio do PNCP e lista completa de municípios IBGE
+  useEffect(() => {
+    let ativo = true;
+    setLoadingCatalogosPncp(true);
+    void carregarCatalogosDominioPncp()
+      .then((cat) => {
+        if (ativo) setCatalogosDominio(cat);
+      })
+      .finally(() => {
+        if (ativo) setLoadingCatalogosPncp(false);
+      });
+
+    setLoadingMunicipiosIbge(true);
+    void carregarMunicipiosIbgePncp()
+      .then((muns) => {
+        if (ativo && muns.length > 0) setMunicipiosCatalogo(muns);
+      })
+      .finally(() => {
+        if (ativo) setLoadingMunicipiosIbge(false);
+      });
+
+    return () => {
+      ativo = false;
+    };
+  }, []);
+
   const fecharTodosOsSeletores = () => {
     setShowStatePicker(false);
     setShowModalidadesPicker(false);
     setShowFontesPicker(false);
+    setOpenAdvancedDropdown(null);
+  };
+
+  const toggleAdvancedDropdown = (key: string) => {
+    setShowStatePicker(false);
+    setShowModalidadesPicker(false);
+    setShowFontesPicker(false);
+    setOpenAdvancedDropdown((prev) => (prev === key ? null : key));
   };
 
   // Fecha seletores abertos ao clicar fora ou pressionar ESC
   useEffect(() => {
-    if (!showStatePicker && !showModalidadesPicker && !showFontesPicker) return;
+    if (!showStatePicker && !showModalidadesPicker && !showFontesPicker && !openAdvancedDropdown) return;
 
     const handleMouseDown = (e: MouseEvent) => {
       if (filtersGridRef.current && !filtersGridRef.current.contains(e.target as Node)) {
@@ -292,7 +382,7 @@ export default function RadarOportunidadesTab({
       document.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [showStatePicker, showModalidadesPicker, showFontesPicker, activeItem]);
+  }, [showStatePicker, showModalidadesPicker, showFontesPicker, openAdvancedDropdown, activeItem]);
 
   // Toggle UF Selection (aguarda Concluir ou Buscar Licitações para aplicar)
   const handleToggleUf = (sigla: string) => {
@@ -349,6 +439,99 @@ export default function RadarOportunidadesTab({
     );
   }, [fonteSearchQuery]);
 
+  // Listas dependentes para os dropdowns roláveis avançados
+  const municipiosOpcoes = useMemo(() => {
+    const base =
+      selectedUfs.length > 0
+        ? municipiosCatalogo.filter((m) => m.uf && selectedUfs.includes(m.uf))
+        : municipiosCatalogo;
+    const ids = new Set(base.map((m) => m.id));
+    const extras = selectedMunicipios
+      .filter((id) => !ids.has(id))
+      .map((id) => municipiosCatalogo.find((m) => m.id === id) || { id, nome: id, codigo: id });
+    return [...extras, ...base];
+  }, [municipiosCatalogo, selectedUfs, selectedMunicipios]);
+
+  const amparosOpcoes = useMemo(() => {
+    const base =
+      selectedNormativos.length > 0
+        ? catalogosDominio.amparosLegais.filter((a) => !a.normativoId || selectedNormativos.includes(a.normativoId))
+        : catalogosDominio.amparosLegais;
+    const ids = new Set(base.map((a) => a.id));
+    const extras = selectedAmparosLegais
+      .filter((id) => !ids.has(id))
+      .map((id) => catalogosDominio.amparosLegais.find((a) => a.id === id) || { id, nome: `Amparo ${id}`, codigo: id });
+    return [...extras, ...base];
+  }, [catalogosDominio.amparosLegais, selectedNormativos, selectedAmparosLegais]);
+
+  const orgaosOpcoes = useMemo(() => {
+    const ids = new Set(facetasDinamicas.orgaos.map((o) => o.id));
+    const extras = selectedOrgaos
+      .filter((id) => !ids.has(id))
+      .map((id) => ({ id, nome: id, codigo: id }));
+    return [...extras, ...facetasDinamicas.orgaos];
+  }, [facetasDinamicas.orgaos, selectedOrgaos]);
+
+  const unidadesOpcoes = useMemo(() => {
+    const base =
+      selectedOrgaos.length > 0
+        ? [...facetasDinamicas.unidades].sort((a, b) => {
+            const aMatch = a.cnpjOrgao && selectedOrgaos.includes(a.cnpjOrgao) ? 0 : 1;
+            const bMatch = b.cnpjOrgao && selectedOrgaos.includes(b.cnpjOrgao) ? 0 : 1;
+            return aMatch - bMatch;
+          })
+        : facetasDinamicas.unidades;
+    const ids = new Set(base.map((u) => u.id));
+    const extras = selectedUnidades
+      .filter((id) => !ids.has(id))
+      .map((id) => ({ id, nome: `Unidade ${id}`, codigo: id }));
+    return [...extras, ...base];
+  }, [facetasDinamicas.unidades, selectedOrgaos, selectedUnidades]);
+
+  const fornecedoresOpcoes = useMemo(() => {
+    const ids = new Set(facetasDinamicas.fornecedores.map((f) => f.id));
+    const extras = selectedFornecedores
+      .filter((id) => !ids.has(id))
+      .map((id) => ({ id, nome: id, codigo: id }));
+    return [...extras, ...facetasDinamicas.fornecedores];
+  }, [facetasDinamicas.fornecedores, selectedFornecedores]);
+
+  const advancedFiltersCount = useMemo(() => {
+    let total = 0;
+    if (selectedTiposInstrumento.length > 0) total += 1;
+    if (selectedAnos.length > 0) total += 1;
+    if (selectedOrgaos.length > 0) total += 1;
+    if (selectedUnidades.length > 0) total += 1;
+    if (selectedMunicipios.length > 0) total += 1;
+    if (selectedEsferas.length > 0) total += 1;
+    if (selectedPoderes.length > 0) total += 1;
+    if (emendaParlamentar) total += 1;
+    if (selectedNormativos.length > 0) total += 1;
+    if (selectedAmparosLegais.length > 0) total += 1;
+    if (selectedModosDisputa.length > 0) total += 1;
+    if (selectedCriteriosJulgamento.length > 0) total += 1;
+    if (selectedFornecedores.length > 0) total += 1;
+    if (itemSigiloso) total += 1;
+    if (notaFiscalEletronica) total += 1;
+    return total;
+  }, [
+    selectedTiposInstrumento,
+    selectedAnos,
+    selectedOrgaos,
+    selectedUnidades,
+    selectedMunicipios,
+    selectedEsferas,
+    selectedPoderes,
+    emendaParlamentar,
+    selectedNormativos,
+    selectedAmparosLegais,
+    selectedModosDisputa,
+    selectedCriteriosJulgamento,
+    selectedFornecedores,
+    itemSigiloso,
+    notaFiscalEletronica,
+  ]);
+
   type FiltrosBuscaOverrides = {
     keyword?: string;
     pncpLinkFilter?: string;
@@ -360,6 +543,58 @@ export default function RadarOportunidadesTab({
     valorMin?: string;
     valorMax?: string;
     periodDays?: number;
+    selectedTiposInstrumento?: string[];
+    selectedAnos?: string[];
+    selectedOrgaos?: string[];
+    selectedUnidades?: string[];
+    selectedMunicipios?: string[];
+    selectedEsferas?: string[];
+    selectedPoderes?: string[];
+    emendaParlamentar?: FiltroBooleanoPncp;
+    selectedNormativos?: string[];
+    selectedAmparosLegais?: string[];
+    selectedModosDisputa?: string[];
+    selectedCriteriosJulgamento?: string[];
+    selectedFornecedores?: string[];
+    itemSigiloso?: FiltroBooleanoPncp;
+    notaFiscalEletronica?: FiltroBooleanoPncp;
+  };
+
+  const limparSomenteFiltrosAvancados = () => {
+    fecharTodosOsSeletores();
+    setSelectedTiposInstrumento([]);
+    setSelectedAnos([]);
+    setSelectedOrgaos([]);
+    setSelectedUnidades([]);
+    setSelectedMunicipios([]);
+    setSelectedEsferas([]);
+    setSelectedPoderes([]);
+    setEmendaParlamentar("");
+    setSelectedNormativos([]);
+    setSelectedAmparosLegais([]);
+    setSelectedModosDisputa([]);
+    setSelectedCriteriosJulgamento([]);
+    setSelectedFornecedores([]);
+    setItemSigiloso("");
+    setNotaFiscalEletronica("");
+    setPage(1);
+    handleFetchPNCP(1, {
+      selectedTiposInstrumento: [],
+      selectedAnos: [],
+      selectedOrgaos: [],
+      selectedUnidades: [],
+      selectedMunicipios: [],
+      selectedEsferas: [],
+      selectedPoderes: [],
+      emendaParlamentar: "",
+      selectedNormativos: [],
+      selectedAmparosLegais: [],
+      selectedModosDisputa: [],
+      selectedCriteriosJulgamento: [],
+      selectedFornecedores: [],
+      itemSigiloso: "",
+      notaFiscalEletronica: "",
+    });
   };
 
   // Clear all filters (envia snapshot zerado diretamente, sem depender de closure antiga)
@@ -380,6 +615,21 @@ export default function RadarOportunidadesTab({
     setPeriodDays(90);
     setUfSearchQuery("");
     setFonteSearchQuery("");
+    setSelectedTiposInstrumento([]);
+    setSelectedAnos([]);
+    setSelectedOrgaos([]);
+    setSelectedUnidades([]);
+    setSelectedMunicipios([]);
+    setSelectedEsferas([]);
+    setSelectedPoderes([]);
+    setEmendaParlamentar("");
+    setSelectedNormativos([]);
+    setSelectedAmparosLegais([]);
+    setSelectedModosDisputa([]);
+    setSelectedCriteriosJulgamento([]);
+    setSelectedFornecedores([]);
+    setItemSigiloso("");
+    setNotaFiscalEletronica("");
     setPage(1);
     handleFetchPNCP(1, {
       keyword: "",
@@ -392,6 +642,21 @@ export default function RadarOportunidadesTab({
       valorMin: "",
       valorMax: "",
       periodDays: 90,
+      selectedTiposInstrumento: [],
+      selectedAnos: [],
+      selectedOrgaos: [],
+      selectedUnidades: [],
+      selectedMunicipios: [],
+      selectedEsferas: [],
+      selectedPoderes: [],
+      emendaParlamentar: "",
+      selectedNormativos: [],
+      selectedAmparosLegais: [],
+      selectedModosDisputa: [],
+      selectedCriteriosJulgamento: [],
+      selectedFornecedores: [],
+      itemSigiloso: "",
+      notaFiscalEletronica: "",
     });
   };
 
@@ -416,6 +681,21 @@ export default function RadarOportunidadesTab({
     const valorMinAtivo = opts.valorMin !== undefined ? opts.valorMin : valorMin;
     const valorMaxAtivo = opts.valorMax !== undefined ? opts.valorMax : valorMax;
     const periodDaysAtivo = opts.periodDays !== undefined ? opts.periodDays : periodDays;
+    const tiposInstrumentoAtivos = opts.selectedTiposInstrumento !== undefined ? opts.selectedTiposInstrumento : selectedTiposInstrumento;
+    const anosAtivos = opts.selectedAnos !== undefined ? opts.selectedAnos : selectedAnos;
+    const orgaosAtivos = opts.selectedOrgaos !== undefined ? opts.selectedOrgaos : selectedOrgaos;
+    const unidadesAtivas = opts.selectedUnidades !== undefined ? opts.selectedUnidades : selectedUnidades;
+    const municipiosAtivos = opts.selectedMunicipios !== undefined ? opts.selectedMunicipios : selectedMunicipios;
+    const esferasAtivas = opts.selectedEsferas !== undefined ? opts.selectedEsferas : selectedEsferas;
+    const poderesAtivos = opts.selectedPoderes !== undefined ? opts.selectedPoderes : selectedPoderes;
+    const emendaAtiva = opts.emendaParlamentar !== undefined ? opts.emendaParlamentar : emendaParlamentar;
+    const normativosAtivos = opts.selectedNormativos !== undefined ? opts.selectedNormativos : selectedNormativos;
+    const amparosAtivos = opts.selectedAmparosLegais !== undefined ? opts.selectedAmparosLegais : selectedAmparosLegais;
+    const modosDisputaAtivos = opts.selectedModosDisputa !== undefined ? opts.selectedModosDisputa : selectedModosDisputa;
+    const criteriosAtivos = opts.selectedCriteriosJulgamento !== undefined ? opts.selectedCriteriosJulgamento : selectedCriteriosJulgamento;
+    const fornecedoresAtivos = opts.selectedFornecedores !== undefined ? opts.selectedFornecedores : selectedFornecedores;
+    const itemSigilosoAtivo = opts.itemSigiloso !== undefined ? opts.itemSigiloso : itemSigiloso;
+    const notaFiscalAtiva = opts.notaFiscalEletronica !== undefined ? opts.notaFiscalEletronica : notaFiscalEletronica;
 
     try {
       const json = await buscarContratacoesPncp({
@@ -429,11 +709,28 @@ export default function RadarOportunidadesTab({
         modalidades: modsAtivas,
         fontes: fontesAtivas,
         periodDays: periodDaysAtivo,
+        tiposInstrumento: tiposInstrumentoAtivos,
+        anos: anosAtivos,
+        orgaos: orgaosAtivos,
+        unidades: unidadesAtivas,
+        municipios: municipiosAtivos,
+        esferas: esferasAtivas,
+        poderes: poderesAtivos,
+        emendaParlamentar: emendaAtiva,
+        normativos: normativosAtivos,
+        amparosLegais: amparosAtivos,
+        modosDisputa: modosDisputaAtivos,
+        criteriosJulgamento: criteriosAtivos,
+        fornecedores: fornecedoresAtivos,
+        itemSigiloso: itemSigilosoAtivo,
+        notaFiscalEletronica: notaFiscalAtiva,
       });
 
       if (currentGeneration !== fetchGenerationRef.current) return;
 
       if (json && Array.isArray(json.data)) {
+        // Hidrata dinamicamente os dropdowns roláveis de Órgãos, Unidades e Fornecedores com dados reais do PNCP
+        setFacetasDinamicas((prev) => mesclarFacetasDinamicasPncp(prev, json.data, json.facetas));
         const mapped: LicitacaoDetailed[] = json.data.map((item: any, idx: number) => {
           const numControle = item.idContratacaoPNCP || item.numeroControlePNCP || `${item.cnpjOrgao || '00000000000100'}-1-${idx}/${item.anoCompra || 2026}`;
           const cnpj = item.cnpjOrgao || item.orgaoEntidade?.cnpj || "";
@@ -701,16 +998,28 @@ export default function RadarOportunidadesTab({
     handleFetchPNCP(1);
   }, [statusFiltro, pageSize, periodDays]);
 
-  // Sincroniza disputas salvas com o banco em segundo plano ao abrir o Radar.
+  const [erroSalvarFavorito, setErroSalvarFavorito] = useState<string | null>(null);
+
+  // Sincroniza disputas salvas com o banco ao abrir o Radar, via Realtime e ao focar/autenticar.
   useEffect(() => {
     let cancelado = false;
-    sincronizarDisputasSalvasComNuvem(lerDisputasSalvasLocal())
-      .then((mesclada) => {
-        if (!cancelado) setDisputasSalvas(mesclada);
-      })
-      .catch(() => {});
+    const syncFavoritos = () => {
+      void sincronizarDisputasSalvasComNuvem(lerDisputasSalvasLocal())
+        .then((mesclada) => {
+          if (!cancelado) setDisputasSalvas(mesclada);
+        })
+        .catch(() => {});
+    };
+    syncFavoritos();
+    window.addEventListener("focus", syncFavoritos);
+    window.addEventListener("aip_sync_disputas", syncFavoritos);
+    const unsubFavoritos = subscribeToSupabaseTable("disputas_salvas_radar", syncFavoritos);
+
     return () => {
       cancelado = true;
+      unsubFavoritos();
+      window.removeEventListener("focus", syncFavoritos);
+      window.removeEventListener("aip_sync_disputas", syncFavoritos);
     };
   }, []);
 
@@ -722,13 +1031,22 @@ export default function RadarOportunidadesTab({
   const disputaEstaSalva = (item: { numeroControlePNCP?: string; id?: string }) =>
     chavesSalvasSet.has(chaveDisputaSalva(item));
 
-  const handleToggleSalvarDisputa = (item: LicitacaoDetailed, e?: React.MouseEvent) => {
+  const handleToggleSalvarDisputa = async (item: LicitacaoDetailed, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setDisputasSalvas((prev) => {
-      const resultado = alternarDisputaSalva(prev, item);
-      persistirAlternanciaSalvoNaNuvem(resultado);
-      return resultado.lista;
-    });
+    setErroSalvarFavorito(null);
+    const anterior = disputasSalvas;
+    const resultado = alternarDisputaSalva(anterior, item);
+    setDisputasSalvas(resultado.lista);
+
+    const resp = await persistirAlternanciaSalvoComResultado(resultado);
+    if (!resp.ok) {
+      // Reverte para não fingir que foi salvo no banco de dados
+      gravarDisputasSalvasLocal(anterior);
+      setDisputasSalvas(anterior);
+      setErroSalvarFavorito(
+        resp.error || "Não foi possível salvar a alteração de favorito no banco de dados Supabase."
+      );
+    }
   };
 
   const disputasSalvasFiltradas = useMemo(() => {
@@ -1198,6 +1516,22 @@ export default function RadarOportunidadesTab({
         </div>
       </Card>
 
+      {erroSalvarFavorito && (
+        <div
+          role="alert"
+          className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive flex items-center justify-between gap-3"
+        >
+          <span className="font-medium">{erroSalvarFavorito}</span>
+          <button
+            type="button"
+            onClick={() => setErroSalvarFavorito(null)}
+            className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {/* Navegação interna do Radar: Explorar PNCP x Disputas Salvas */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
@@ -1294,23 +1628,54 @@ export default function RadarOportunidadesTab({
       <div className={radarSubTab === "explorar" ? "grid grid-cols-1 lg:grid-cols-12 gap-6" : "hidden"}>
 
         {/* Top Horizontal Filter Controls (Full Width) */}
-        <Card className="lg:col-span-12 rounded-xl shadow-xs p-5 space-y-4">
-          <div className="flex items-center justify-between border-b border-border pb-3">
+        <Card ref={filtersGridRef} className="lg:col-span-12 rounded-xl shadow-xs p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
             <div className="flex items-center gap-2">
               <SlidersHorizontal className="w-4 h-4 text-primary" />
               <h4 className="font-bold text-foreground text-sm">Filtros Avançados PNCP</h4>
+              {advancedFiltersCount > 0 && (
+                <Badge variant="secondary" className="text-[10px] font-bold">
+                  {advancedFiltersCount} avançado{advancedFiltersCount > 1 ? "s" : ""} ativo{advancedFiltersCount > 1 ? "s" : ""}
+                </Badge>
+              )}
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={handleResetFilters}
-              className="h-auto p-0 text-[10px] text-muted-foreground hover:text-primary hover:bg-transparent flex items-center gap-1 font-medium"
-              title="Limpar todos os filtros"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Limpar Filtros
-            </Button>
+            <div className="flex items-center gap-3">
+              <Button
+                type="button"
+                variant={showAdvancedFilters || advancedFiltersCount > 0 ? "secondary" : "outline"}
+                size="sm"
+                onClick={() => {
+                  fecharTodosOsSeletores();
+                  setShowAdvancedFilters((prev) => !prev);
+                }}
+                aria-expanded={showAdvancedFilters}
+                className="h-7 px-2.5 text-[11px] font-bold gap-1.5"
+              >
+                <Filter className="w-3.5 h-3.5 text-primary" />
+                <span>Mais Filtros PNCP</span>
+                {advancedFiltersCount > 0 && (
+                  <Badge className="text-[9px] font-extrabold px-1.5 py-0 rounded-full">
+                    {advancedFiltersCount}
+                  </Badge>
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    showAdvancedFilters ? "rotate-180 text-primary" : ""
+                  }`}
+                />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={handleResetFilters}
+                className="h-auto p-0 text-[10px] text-muted-foreground hover:text-primary hover:bg-transparent flex items-center gap-1 font-medium"
+                title="Limpar todos os filtros"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Limpar Filtros
+              </Button>
+            </div>
           </div>
 
           {/* Direct PNCP Dispute Link or Control ID Filter Input */}
@@ -1383,7 +1748,7 @@ export default function RadarOportunidadesTab({
             </div>
           </div>
 
-          <div ref={filtersGridRef} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
             {/* Keyword Search */}
             <div className="space-y-1.5">
               <label className="text-[10px] font-bold text-foreground uppercase tracking-wider block">Palavra-Chave / Produto / Objeto</label>
@@ -1443,6 +1808,7 @@ export default function RadarOportunidadesTab({
                   setShowStatePicker(proximo);
                   setShowModalidadesPicker(false);
                   setShowFontesPicker(false);
+                  setOpenAdvancedDropdown(null);
                 }}
                 className="w-full h-9 px-2.5 text-xs justify-between gap-2 font-normal"
               >
@@ -1574,6 +1940,7 @@ export default function RadarOportunidadesTab({
                   setShowModalidadesPicker(proximo);
                   setShowStatePicker(false);
                   setShowFontesPicker(false);
+                  setOpenAdvancedDropdown(null);
                 }}
                 className="w-full h-9 px-2.5 text-xs justify-between gap-2 font-normal"
               >
@@ -1622,7 +1989,7 @@ export default function RadarOportunidadesTab({
                   </div>
 
                   {/* Options */}
-                  <div className="space-y-1">
+                  <div className="max-h-56 overflow-y-auto space-y-1 scrollbar-thin pr-1">
                     {ALL_MODALIDADES.map(m => {
                       const isSelected = selectedModalidades.includes(m.id);
                       return (
@@ -1678,6 +2045,7 @@ export default function RadarOportunidadesTab({
                   setShowFontesPicker(proximo);
                   setShowStatePicker(false);
                   setShowModalidadesPicker(false);
+                  setOpenAdvancedDropdown(null);
                 }}
                 className="w-full h-9 px-2.5 text-xs justify-between gap-2 font-normal"
               >
@@ -1883,6 +2251,602 @@ export default function RadarOportunidadesTab({
               </Button>
             </div>
           </div>
+
+          {/* Chips de resumo dos filtros avançados ativos (visível mesmo com painel recolhido) */}
+          {advancedFiltersCount > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-border/60">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mr-1">
+                Filtros PNCP ativos:
+              </span>
+              {selectedTiposInstrumento.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Instrumento: {selectedTiposInstrumento.map((id) => catalogosDominio.tiposInstrumento.find((x) => x.id === id)?.nome || id).join(", ")}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTiposInstrumento([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedTiposInstrumento: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de instrumento convocatório"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedAnos.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Ano: {selectedAnos.join(", ")}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAnos([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedAnos: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de ano"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedOrgaos.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Órgãos ({selectedOrgaos.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOrgaos([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedOrgaos: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de órgãos"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedUnidades.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Unidades ({selectedUnidades.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedUnidades([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedUnidades: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de unidades"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedMunicipios.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Municípios ({selectedMunicipios.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedMunicipios([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedMunicipios: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de municípios"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedEsferas.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Esferas: {selectedEsferas.map((id) => PNCP_ESFERAS_PADRAO.find((x) => x.id === id)?.nome || id).join(", ")}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedEsferas([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedEsferas: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de esferas"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedPoderes.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Poderes: {selectedPoderes.map((id) => PNCP_PODERES_PADRAO.find((x) => x.id === id)?.nome || id).join(", ")}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPoderes([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedPoderes: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de poderes"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {emendaParlamentar && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Emenda Parlamentar: {emendaParlamentar === "true" ? "Sim" : "Não"}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmendaParlamentar("");
+                      setPage(1);
+                      handleFetchPNCP(1, { emendaParlamentar: "" });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de emenda parlamentar"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedNormativos.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Normativos ({selectedNormativos.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedNormativos([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedNormativos: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de normativos base"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedAmparosLegais.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Amparos Legais ({selectedAmparosLegais.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAmparosLegais([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedAmparosLegais: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de amparos legais"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedModosDisputa.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Modos de Disputa: {selectedModosDisputa.map((id) => catalogosDominio.modosDisputa.find((x) => x.id === id)?.nome || id).join(", ")}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedModosDisputa([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedModosDisputa: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de modos de disputa"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedCriteriosJulgamento.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Critério ({selectedCriteriosJulgamento.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCriteriosJulgamento([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedCriteriosJulgamento: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de critério de julgamento"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {selectedFornecedores.length > 0 && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Fornecedores ({selectedFornecedores.length})
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFornecedores([]);
+                      setPage(1);
+                      handleFetchPNCP(1, { selectedFornecedores: [] });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de fornecedores"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {itemSigiloso && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  Item Sigiloso: {itemSigiloso === "true" ? "Sim" : "Não"}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setItemSigiloso("");
+                      setPage(1);
+                      handleFetchPNCP(1, { itemSigiloso: "" });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de item sigiloso"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+              {notaFiscalEletronica && (
+                <Badge variant="secondary" className="text-[10px] gap-1 pr-1">
+                  NF-e: {notaFiscalEletronica === "true" ? "Sim" : "Não"}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotaFiscalEletronica("");
+                      setPage(1);
+                      handleFetchPNCP(1, { notaFiscalEletronica: "" });
+                    }}
+                    className="hover:text-destructive cursor-pointer"
+                    aria-label="Remover filtro de nota fiscal eletrônica"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Badge>
+              )}
+            </div>
+          )}
+
+          {/* Painel Expansível: Todos os 14 novos filtros oficiais do PNCP + Municípios IBGE */}
+          {showAdvancedFilters && (
+            <div className="pt-4 border-t border-border space-y-4 animate-in fade-in duration-150">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h5 className="text-xs font-bold text-foreground">
+                    Catálogo Completo de Filtros do Portal PNCP
+                  </h5>
+                  <p className="text-[11px] text-muted-foreground">
+                    Selecione um ou mais critérios nos dropdowns roláveis abaixo e clique em &ldquo;Aplicar Filtros PNCP&rdquo;.
+                  </p>
+                </div>
+                {advancedFiltersCount > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={limparSomenteFiltrosAvancados}
+                    className="h-7 px-2 text-[11px] text-destructive hover:text-destructive"
+                  >
+                    <RotateCcw className="w-3 h-3 mr-1" />
+                    Limpar Avançados
+                  </Button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <PncpFilterDropdown
+                  id="tipos_instrumento"
+                  label="Tipos de Instrumento Convocatório"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar instrumento (Edital, Aviso...)"
+                  allLabel="Todos os Instrumentos"
+                  options={catalogosDominio.tiposInstrumento}
+                  selectedValues={selectedTiposInstrumento}
+                  onChange={setSelectedTiposInstrumento}
+                  isOpen={openAdvancedDropdown === "tipos_instrumento"}
+                  onToggleOpen={() => toggleAdvancedDropdown("tipos_instrumento")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingCatalogosPncp}
+                />
+
+                <PncpFilterDropdown
+                  id="anos"
+                  label="Ano da Contratação"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar ano (ex: 2026, 2025)..."
+                  allLabel="Todos os Anos"
+                  options={PNCP_ANOS_CONTRATACAO}
+                  selectedValues={selectedAnos}
+                  onChange={setSelectedAnos}
+                  isOpen={openAdvancedDropdown === "anos"}
+                  onToggleOpen={() => toggleAdvancedDropdown("anos")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <PncpFilterDropdown
+                  id="orgaos"
+                  label="Órgãos"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar órgão por nome ou CNPJ..."
+                  allLabel="Todos os Órgãos"
+                  options={orgaosOpcoes}
+                  selectedValues={selectedOrgaos}
+                  onChange={setSelectedOrgaos}
+                  isOpen={openAdvancedDropdown === "orgaos"}
+                  onToggleOpen={() => toggleAdvancedDropdown("orgaos")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  allowCustomEntry
+                  customEntryLabel="Filtrar por órgão/CNPJ"
+                  emptyText="Digite um nome ou CNPJ (14 dígitos) para filtrar"
+                />
+
+                <PncpFilterDropdown
+                  id="unidades"
+                  label="Unidades"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar UASG ou nome da unidade..."
+                  allLabel="Todas as Unidades"
+                  options={unidadesOpcoes}
+                  selectedValues={selectedUnidades}
+                  onChange={setSelectedUnidades}
+                  isOpen={openAdvancedDropdown === "unidades"}
+                  onToggleOpen={() => toggleAdvancedDropdown("unidades")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  allowCustomEntry
+                  customEntryLabel="Filtrar por unidade/UASG"
+                  emptyText="Digite o código da UASG ou nome da unidade"
+                />
+
+                <PncpFilterDropdown
+                  id="municipios"
+                  label={
+                    selectedUfs.length > 0
+                      ? `Municípios (${selectedUfs.join(", ")})`
+                      : "Municípios (IBGE Oficial)"
+                  }
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar município ou código IBGE..."
+                  allLabel="Todos os Municípios"
+                  options={municipiosOpcoes}
+                  selectedValues={selectedMunicipios}
+                  onChange={setSelectedMunicipios}
+                  isOpen={openAdvancedDropdown === "municipios"}
+                  onToggleOpen={() => toggleAdvancedDropdown("municipios")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingMunicipiosIbge}
+                  emptyText="Nenhum município encontrado para a busca"
+                />
+
+                <PncpFilterDropdown
+                  id="esferas"
+                  label="Esferas"
+                  placeholder="Selecione"
+                  allLabel="Todas as Esferas"
+                  searchable={false}
+                  options={PNCP_ESFERAS_PADRAO}
+                  selectedValues={selectedEsferas}
+                  onChange={setSelectedEsferas}
+                  isOpen={openAdvancedDropdown === "esferas"}
+                  onToggleOpen={() => toggleAdvancedDropdown("esferas")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <PncpFilterDropdown
+                  id="poderes"
+                  label="Poderes"
+                  placeholder="Selecione"
+                  allLabel="Todos os Poderes"
+                  searchable={false}
+                  options={PNCP_PODERES_PADRAO}
+                  selectedValues={selectedPoderes}
+                  onChange={setSelectedPoderes}
+                  isOpen={openAdvancedDropdown === "poderes"}
+                  onToggleOpen={() => toggleAdvancedDropdown("poderes")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <PncpFilterDropdown
+                  id="emenda_parlamentar"
+                  label="Emenda Parlamentar"
+                  placeholder="Selecione"
+                  allLabel="Todas (com e sem emenda)"
+                  mode="single"
+                  searchable={false}
+                  options={PNCP_OPCOES_EMENDA_PARLAMENTAR}
+                  selectedValues={emendaParlamentar ? [emendaParlamentar] : []}
+                  onChange={(vals) => setEmendaParlamentar((vals[0] as FiltroBooleanoPncp) || "")}
+                  isOpen={openAdvancedDropdown === "emenda_parlamentar"}
+                  onToggleOpen={() => toggleAdvancedDropdown("emenda_parlamentar")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <PncpFilterDropdown
+                  id="normativos_base"
+                  label="Normativos Base"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar lei ou normativo (ex: 14.133, 13.303)..."
+                  allLabel="Todos os Normativos"
+                  options={catalogosDominio.normativosBase}
+                  selectedValues={selectedNormativos}
+                  onChange={setSelectedNormativos}
+                  isOpen={openAdvancedDropdown === "normativos_base"}
+                  onToggleOpen={() => toggleAdvancedDropdown("normativos_base")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingCatalogosPncp}
+                />
+
+                <PncpFilterDropdown
+                  id="amparos_legais"
+                  label="Amparos Legais"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar artigo/inciso (ex: Art. 75, II, Art. 28)..."
+                  allLabel="Todos os Amparos Legais"
+                  options={amparosOpcoes}
+                  selectedValues={selectedAmparosLegais}
+                  onChange={setSelectedAmparosLegais}
+                  isOpen={openAdvancedDropdown === "amparos_legais"}
+                  onToggleOpen={() => toggleAdvancedDropdown("amparos_legais")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingCatalogosPncp}
+                />
+
+                <PncpFilterDropdown
+                  id="modos_disputa"
+                  label="Modos de Disputa"
+                  placeholder="Selecione"
+                  allLabel="Todos os Modos de Disputa"
+                  searchable={false}
+                  options={catalogosDominio.modosDisputa}
+                  selectedValues={selectedModosDisputa}
+                  onChange={setSelectedModosDisputa}
+                  isOpen={openAdvancedDropdown === "modos_disputa"}
+                  onToggleOpen={() => toggleAdvancedDropdown("modos_disputa")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingCatalogosPncp}
+                />
+
+                <PncpFilterDropdown
+                  id="criterios_julgamento"
+                  label="Critério de Julgamento"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar critério (Menor preço, Maior desconto...)"
+                  allLabel="Todos os Critérios"
+                  options={catalogosDominio.criteriosJulgamento}
+                  selectedValues={selectedCriteriosJulgamento}
+                  onChange={setSelectedCriteriosJulgamento}
+                  isOpen={openAdvancedDropdown === "criterios_julgamento"}
+                  onToggleOpen={() => toggleAdvancedDropdown("criterios_julgamento")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  loading={loadingCatalogosPncp}
+                />
+
+                <PncpFilterDropdown
+                  id="fornecedores"
+                  label="Fornecedores/Arrematantes"
+                  placeholder="Selecione"
+                  searchPlaceholder="Buscar fornecedor por nome ou CNPJ/CPF..."
+                  allLabel="Todos os Fornecedores"
+                  options={fornecedoresOpcoes}
+                  selectedValues={selectedFornecedores}
+                  onChange={setSelectedFornecedores}
+                  isOpen={openAdvancedDropdown === "fornecedores"}
+                  onToggleOpen={() => toggleAdvancedDropdown("fornecedores")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                  allowCustomEntry
+                  customEntryLabel="Filtrar por fornecedor/CNPJ"
+                  emptyText="Digite o CNPJ, CPF ou razão social do fornecedor"
+                />
+
+                <PncpFilterDropdown
+                  id="item_sigiloso"
+                  label="Item Sigiloso"
+                  placeholder="Selecione"
+                  allLabel="Todos (públicos e sigilosos)"
+                  mode="single"
+                  searchable={false}
+                  options={PNCP_OPCOES_ITEM_SIGILOSO}
+                  selectedValues={itemSigiloso ? [itemSigiloso] : []}
+                  onChange={(vals) => setItemSigiloso((vals[0] as FiltroBooleanoPncp) || "")}
+                  isOpen={openAdvancedDropdown === "item_sigiloso"}
+                  onToggleOpen={() => toggleAdvancedDropdown("item_sigiloso")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <PncpFilterDropdown
+                  id="nota_fiscal_eletronica"
+                  label="Nota Fiscal Eletrônica"
+                  placeholder="Selecione"
+                  allLabel="Todas"
+                  mode="single"
+                  searchable={false}
+                  options={PNCP_OPCOES_NOTA_FISCAL}
+                  selectedValues={notaFiscalEletronica ? [notaFiscalEletronica] : []}
+                  onChange={(vals) => setNotaFiscalEletronica((vals[0] as FiltroBooleanoPncp) || "")}
+                  isOpen={openAdvancedDropdown === "nota_fiscal_eletronica"}
+                  onToggleOpen={() => toggleAdvancedDropdown("nota_fiscal_eletronica")}
+                  onApply={() => {
+                    setPage(1);
+                    handleFetchPNCP(1);
+                  }}
+                />
+
+                <div className="flex items-end justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setShowAdvancedFilters(false)}
+                    className="h-9 px-3 text-xs font-semibold"
+                  >
+                    Recolher
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      fecharTodosOsSeletores();
+                      setPage(1);
+                      handleFetchPNCP(1);
+                    }}
+                    disabled={loading}
+                    className="h-9 px-4 text-xs font-bold gap-1.5"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    Aplicar Filtros PNCP
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
         </Card>
 
         {/* Bottom Section: Full-Width Results List */}

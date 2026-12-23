@@ -21,7 +21,11 @@ import {
 import { addEditalToHistory } from "./editalHistory";
 import { buscarContratacoesPncp, listarItensCompraPncp, type ItemPrecoPncp } from "./pncpClient";
 import { type StatusBuscaPncp } from "./pncpQuery";
-import { saveDisputaToSupabase } from "./supabaseClient";
+import {
+  fetchRadarAutopilotEstadoFromSupabase,
+  saveDisputaToSupabase,
+  saveRadarAutopilotEstadoToSupabase,
+} from "./supabaseClient";
 import {
   ConfiguracaoFiscalEmpresa,
   ResultadoCalculoFiscal,
@@ -426,11 +430,146 @@ export function sincronizarConfigAutopilotComServidor(
   serverSyncTimeout = setTimeout(enviar, 600);
 }
 
+const AUTOPILOT_SUPABASE_MIGRADO_KEY = "aip_radar_autopilot_migrado_v1";
+let supabaseAutopilotSyncTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function notificarErroSyncAutopilot(error?: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent("aip_autopilot_sync_error", {
+      detail: { error: error || "" },
+    })
+  );
+}
+
+function agendarPersistenciaAutopilotSupabase(payload: {
+  config?: AutopilotConfig;
+  resultados?: AutopilotDisputaResultado[];
+}): void {
+  if (typeof window === "undefined") return;
+  if (supabaseAutopilotSyncTimeout) clearTimeout(supabaseAutopilotSyncTimeout);
+  supabaseAutopilotSyncTimeout = setTimeout(() => {
+    const configAtual = payload.config ?? carregarConfigAutopilot();
+    const resultadosAtuais = (payload.resultados ?? carregarResultadosAutopilot()).slice(0, 80);
+    void saveRadarAutopilotEstadoToSupabase({
+      config: configAtual as unknown as Record<string, any>,
+      resultados: resultadosAtuais as unknown as any[],
+    })
+      .then((res) => {
+        if (!res.ok) {
+          notificarErroSyncAutopilot(
+            res.error || "Falha ao salvar configurações/resultados do Autopilot no Supabase."
+          );
+        } else {
+          notificarErroSyncAutopilot("");
+        }
+      })
+      .catch((err) => {
+        notificarErroSyncAutopilot(
+          err?.message || "Falha de rede ao salvar estado do Autopilot no Supabase."
+        );
+      });
+  }, 450);
+}
+
+export async function sincronizarAutopilotComSupabase(): Promise<{
+  ok: boolean;
+  config?: AutopilotConfig;
+  resultados?: AutopilotDisputaResultado[];
+  migrado?: boolean;
+  error?: string;
+}> {
+  const resp = await fetchRadarAutopilotEstadoFromSupabase();
+  if (!resp.ok) {
+    return { ok: false, error: resp.error };
+  }
+
+  const userId = String(resp.userId || "anon");
+  if (resp.exists) {
+    let configHidratada: AutopilotConfig | undefined;
+    if (resp.config && typeof resp.config === "object" && Object.keys(resp.config).length > 0) {
+      const merged = {
+        ...carregarConfigAutopilot(),
+        ...resp.config,
+      } as AutopilotConfig;
+      try {
+        localStorage.setItem(AUTOPILOT_CONFIG_STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // ignore quota errors
+      }
+      configHidratada = merged;
+      dispararEventoAsync("aip_autopilot_config_updated");
+    }
+
+    const resultadosRemotos = Array.isArray(resp.resultados)
+      ? (resp.resultados as AutopilotDisputaResultado[]).slice(0, 80)
+      : [];
+    try {
+      localStorage.setItem(AUTOPILOT_RESULTS_STORAGE_KEY, JSON.stringify(resultadosRemotos));
+    } catch {
+      // ignore quota errors
+    }
+    dispararEventoAsync("aip_autopilot_results_updated");
+    notificarErroSyncAutopilot("");
+    return {
+      ok: true,
+      config: configHidratada ?? carregarConfigAutopilot(),
+      resultados: resultadosRemotos,
+      migrado: false,
+    };
+  }
+
+  // Migração automática 1x de dados legados que só existiam no navegador
+  let jaMigrado = false;
+  try {
+    const rawFlag = localStorage.getItem(AUTOPILOT_SUPABASE_MIGRADO_KEY);
+    const parsedFlag = rawFlag ? JSON.parse(rawFlag) : {};
+    jaMigrado = Boolean(parsedFlag && parsedFlag[userId]);
+  } catch {
+    jaMigrado = false;
+  }
+
+  const temConfigLocal = Boolean(localStorage.getItem(AUTOPILOT_CONFIG_STORAGE_KEY));
+  const resultadosLocais = carregarResultadosAutopilot();
+  if (!jaMigrado && (temConfigLocal || resultadosLocais.length > 0)) {
+    const cfgLocal = carregarConfigAutopilot();
+    const saveRes = await saveRadarAutopilotEstadoToSupabase({
+      config: cfgLocal as unknown as Record<string, any>,
+      resultados: resultadosLocais.slice(0, 80) as unknown as any[],
+    });
+    if (saveRes.ok) {
+      try {
+        const rawFlag = localStorage.getItem(AUTOPILOT_SUPABASE_MIGRADO_KEY);
+        const parsedFlag = rawFlag ? JSON.parse(rawFlag) : {};
+        parsedFlag[userId] = new Date().toISOString();
+        localStorage.setItem(AUTOPILOT_SUPABASE_MIGRADO_KEY, JSON.stringify(parsedFlag));
+      } catch {
+        // ignore
+      }
+      return {
+        ok: true,
+        config: cfgLocal,
+        resultados: resultadosLocais,
+        migrado: true,
+      };
+    }
+    return { ok: false, error: saveRes.error };
+  }
+
+  return {
+    ok: true,
+    config: carregarConfigAutopilot(),
+    resultados: resultadosLocais,
+    migrado: false,
+  };
+}
+
 export function salvarConfigAutopilot(config: AutopilotConfig): void {
   try {
     localStorage.setItem(AUTOPILOT_CONFIG_STORAGE_KEY, JSON.stringify(config));
     dispararEventoAsync("aip_autopilot_config_updated");
     sincronizarConfigAutopilotComServidor(config);
+    agendarPersistenciaAutopilotSupabase({ config });
   } catch {
     // ignore storage errors
   }
@@ -452,6 +591,7 @@ export function salvarResultadosAutopilot(resultados: AutopilotDisputaResultado[
     const limitados = resultados.slice(0, 80);
     localStorage.setItem(AUTOPILOT_RESULTS_STORAGE_KEY, JSON.stringify(limitados));
     dispararEventoAsync("aip_autopilot_results_updated");
+    agendarPersistenciaAutopilotSupabase({ resultados: limitados });
   } catch {
     // ignore storage errors
   }

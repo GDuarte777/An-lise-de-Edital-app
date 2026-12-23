@@ -46,6 +46,7 @@ export default function AiConfigTab() {
 
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // AI test states
   const [testing, setTesting] = useState(false);
@@ -136,11 +137,13 @@ export default function AiConfigTab() {
     return digitado;
   };
 
-  const handleProviderChange = (newProvider: string) => {
+  const handleProviderChange = async (newProvider: string) => {
     setActiveProvider(newProvider);
+    setSaveError(null);
+    setSaveSuccess(false);
     try {
       localStorage.setItem("ai_active_provider", newProvider);
-      saveUserConfigToSupabase({
+      const res = await saveUserConfigToSupabase({
         activeProvider: newProvider,
         geminiKey: valorParaGravar(geminiKey, "gemini"),
         geminiModel: normalizarModeloGeminiSalvo(geminiModel),
@@ -150,18 +153,26 @@ export default function AiConfigTab() {
         anthropicModel,
         deepseekKey: valorParaGravar(deepseekKey, "deepseek"),
         deepseekModel
-      }).catch((err) => console.warn("Erro ao sincronizar provedor com Supabase:", err));
+      });
+      if (!res.success) {
+        setSaveError(
+          res.message || "Não foi possível salvar a troca de provedor de IA no banco de dados Supabase."
+        );
+        return;
+      }
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 1500);
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setSaveError(e?.message || "Erro ao sincronizar o provedor de IA com o Supabase.");
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSaveSuccess(false);
+    setSaveError(null);
 
     const geminiParaGravar = valorParaGravar(geminiKey, "gemini");
     const openaiParaGravar = valorParaGravar(openaiKey, "openai");
@@ -170,6 +181,27 @@ export default function AiConfigTab() {
     const normGeminiModel = normalizarModeloGeminiSalvo(geminiModel);
 
     try {
+      // Persist in user-specific cloud DB table first and confirm before showing success
+      const res = await saveUserConfigToSupabase({
+        activeProvider,
+        geminiKey: geminiParaGravar,
+        geminiModel: normGeminiModel,
+        openaiKey: openaiParaGravar,
+        openaiModel,
+        anthropicKey: anthropicParaGravar,
+        anthropicModel,
+        deepseekKey: deepseekParaGravar,
+        deepseekModel
+      });
+
+      if (!res.success) {
+        setSaveError(
+          res.message ||
+            "Não foi possível salvar as configurações de IA no banco de dados Supabase. Tente novamente."
+        );
+        return;
+      }
+
       localStorage.setItem("ai_active_provider", activeProvider);
 
       localStorage.setItem("ai_gemini_key", geminiParaGravar);
@@ -205,26 +237,14 @@ export default function AiConfigTab() {
       // Force update standard env configs to support legacy route check
       localStorage.setItem("supabase_route_ai", "false"); // Use local router since it has custom keys
 
-      // Persist in user-specific cloud DB table
-      saveUserConfigToSupabase({
-        activeProvider,
-        geminiKey: geminiParaGravar,
-        geminiModel: normGeminiModel,
-        openaiKey: openaiParaGravar,
-        openaiModel,
-        anthropicKey: anthropicParaGravar,
-        anthropicModel,
-        deepseekKey: deepseekParaGravar,
-        deepseekModel
-      }).catch((err) => console.warn("Erro ao sincronizar chaves com Supabase:", err));
-
       window.dispatchEvent(new Event("user-config-loaded"));
 
       setSaveSuccess(true);
       confetti({ particleCount: 60, spread: 50, origin: { y: 0.8 } });
       setTimeout(() => setSaveSuccess(false), 3000);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setSaveError(err?.message || "Erro ao salvar as configurações de IA no banco de dados.");
     } finally {
       setSaving(false);
     }
@@ -367,6 +387,25 @@ export default function AiConfigTab() {
 
   return (
     <div id="ai-config-tab" className="space-y-6 animate-fade-in select-text font-sans">
+
+      {saveError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{saveError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSaveError(null)}
+            className="text-destructive/80 hover:text-destructive font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* Header Info Banner */}
       <Card className="py-6">
