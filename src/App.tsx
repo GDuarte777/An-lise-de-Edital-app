@@ -3,11 +3,12 @@ import {
   FileText, ShieldCheck, FileSpreadsheet,
   Settings, LogOut, ListTodo, Calculator, Sparkles, Cpu, Users,
   Search, Check, FileEdit, ChevronsUpDown, ClipboardCheck,
-  NotebookPen, MessageSquare, Loader2, Scale
+  NotebookPen, MessageSquare, Loader2, Scale, Building2
 } from "lucide-react";
 import { CompanyData, DisputaRow, EditalAnalysis } from "./types";
 import EditalAnalyzerTab from "./components/EditalAnalyzerTab";
 import { resetEditalHistory } from "./utils/editalHistory";
+import { clearAllOfficeLocalState } from "./office/officeConfigStore";
 import { DossieNavigationIntent } from "./utils/disputaDossie";
 import {
   carregarConfigAutopilot,
@@ -66,6 +67,7 @@ const LanceBotTab = lazy(() => import("./components/LanceBotTab"));
 const CompetitorAnalyzerTab = lazy(() => import("./components/CompetitorAnalyzerTab"));
 const NotepadTab = lazy(() => import("./components/NotepadTab"));
 const AiConfigTab = lazy(() => import("./components/AiConfigTab"));
+const AgentsOfficeTab = lazy(() => import("./components/AgentsOfficeTab"));
 
 // Default Initial Corporate profile representing a Brazilian company
 const DEFAULT_COMPANY_DATA: CompanyData = {
@@ -84,6 +86,7 @@ type TabId =
   | "radar"
   | "capag"
   | "disputasSheet"
+  | "agentsOffice"
   | "documents"
   | "calculator"
   | "createDoc"
@@ -97,6 +100,7 @@ const CORE_NAV: { id: TabId; label: string; icon: typeof FileText }[] = [
   { id: "radar", label: "Radar de Oportunidades", icon: Search },
   { id: "capag", label: "Consulta CAPAG", icon: Scale },
   { id: "disputasSheet", label: "Gestão de Disputas", icon: FileSpreadsheet },
+  { id: "agentsOffice", label: "Escritório dos Agentes", icon: Building2 },
 ];
 
 const OPERATIONS_NAV: { id: TabId; label: string; icon: typeof FileText }[] = [
@@ -113,6 +117,7 @@ const TAB_LABELS: Record<TabId, string> = {
   radar: "Radar de Oportunidades",
   capag: "Consulta CAPAG & Risco Pagador (Tesouro Nacional)",
   disputasSheet: "Gestão de Disputas (Painel, Kanban & Calendário)",
+  agentsOffice: "Escritório dos Agentes de Licitações",
   documents: "Certidões & Habilitação",
   calculator: "Cotação & Calculadora",
   createDoc: "Criar Documentos",
@@ -217,6 +222,7 @@ export default function App() {
 
   // Supabase Auth state
   const [supabaseUser, setSupabaseUser] = useState<any | null>(null);
+  const [companyLoadedForUserId, setCompanyLoadedForUserId] = useState<string | null>(null);
   const [activeProvider, setActiveProvider] = useState<string>("gemini");
 
   // Modal preview states
@@ -350,6 +356,7 @@ export default function App() {
         setCompanyData(loadedCompany);
         localStorage.setItem("aip_company_data", JSON.stringify(loadedCompany));
       }
+      setCompanyLoadedForUserId(user.id);
 
       // 2. Fetch User AI Config / Keys
       const dbConfig = await fetchUserConfigFromSupabase();
@@ -440,9 +447,17 @@ export default function App() {
         // Listen for Auth changes in realtime
         const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
           if (session?.user) {
-            setSupabaseUser(session.user);
+            setSupabaseUser((prev: any) => {
+              if (prev && prev.id !== session.user.id) {
+                clearAllOfficeLocalState();
+                setCompanyLoadedForUserId(null);
+              }
+              return session.user;
+            });
             loadUserDataFromSupabase(session.user);
           } else {
+            clearAllOfficeLocalState();
+            setCompanyLoadedForUserId(null);
             setSupabaseUser(null);
           }
         });
@@ -501,9 +516,11 @@ export default function App() {
       ];
       userWorkStorageKeys.forEach((k) => localStorage.removeItem(k));
       resetEditalHistory();
+      clearAllOfficeLocalState();
 
       // Reset state variables
       setCompanyData(DEFAULT_COMPANY_DATA);
+      setCompanyLoadedForUserId(null);
       setActiveEdital(null);
       setCompanySyncError(null);
       setSupabaseUser(null);
@@ -756,9 +773,21 @@ export default function App() {
         </header>
 
         {/* Content Stage Area */}
-        <main className="flex-1 p-4 md:p-6">
-          <div className="max-w-7xl mx-auto space-y-6">
-            {companySyncError && (
+        <main
+          className={
+            activeTab === "agentsOffice"
+              ? "flex-1 p-0 relative h-[calc(100dvh-3.5rem)] overflow-hidden"
+              : "flex-1 p-4 md:p-6"
+          }
+        >
+          <div
+            className={
+              activeTab === "agentsOffice"
+                ? "h-full w-full"
+                : "max-w-7xl mx-auto space-y-6"
+            }
+          >
+            {companySyncError && activeTab !== "agentsOffice" && (
               <div
                 role="alert"
                 className="flex items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
@@ -773,7 +802,7 @@ export default function App() {
                 </button>
               </div>
             )}
-            <div className="select-text w-full">
+            <div className={activeTab === "agentsOffice" ? "h-full w-full" : "select-text w-full"}>
               <Suspense
                 fallback={
                   <div className="flex items-center justify-center py-20 text-muted-foreground gap-2 text-sm">
@@ -837,6 +866,20 @@ export default function App() {
                     activeEdital={activeEdital}
                     onNavigateToAnalyzer={() => setActiveTab("analyzer")}
                     onOpenDisputaDossie={handleOpenDisputaDossie}
+                  />
+                ) : activeTab === "agentsOffice" ? (
+                  <AgentsOfficeTab
+                    key={supabaseUser.id}
+                    accountUserId={supabaseUser.id}
+                    companyData={companyData}
+                    companyProfileReady={companyLoadedForUserId === supabaseUser.id}
+                    onSyncCompanyIdentity={(patch) => {
+                      setCompanyData((prev) => ({
+                        ...prev,
+                        razonSocial: patch.razonSocial ?? prev.razonSocial,
+                        cnpj: patch.cnpj ?? prev.cnpj,
+                      }));
+                    }}
                   />
                 ) : activeTab === "documents" ? (
                   <div className="space-y-4">
