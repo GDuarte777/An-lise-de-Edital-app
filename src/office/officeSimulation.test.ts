@@ -1,208 +1,607 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { AGENTS_CATALOG, OFFICE_ROOMS } from "./types";
+import { describe, expect, it, vi } from "vitest";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  UNREGISTERED_LEGAL_NAME_LABEL,
+  AGENTS_CATALOG,
+  BRAIN_STATE_LABELS,
+  DbAgentStatusRow,
+  DbAgentTaskRow,
+  DbBrainAuthorizationRow,
+  DbDadosEmpresaRow,
+  OFFICIAL_AGENT_KEYS,
+} from "./types";
+import {
+  AGENT_HEARTBEAT_STALE_MS,
+  applyRealtimeListChange,
+  buildEffectiveAgentStatuses,
+  buildOfficeConfigFromDb,
+  buildSafeQueuedTaskInsert,
+  canCancelAgentTask,
+  cancelQueuedTaskInSupabase,
   clearAllOfficeLocalState,
-  createDefaultOfficeConfig,
-  defaultDemoStatusSource,
-  isAgentSignalStale,
-  loadAccountOfficeConfig,
-  normalizeOfficeConfig,
-  resolveEffectiveAgentStatus,
-  saveAccountOfficeConfig,
-  shouldRejectContextDowngrade,
+  computeBrainState,
+  createQueuedTaskInSupabase,
+  fetchInitialOfficeData,
+  isBrainAuthorized,
+  isLastSeenStale,
+  removeAllOfficeRealtimeChannels,
+  saveOfficeConfigInSupabase,
+  subscribeOfficeRealtime,
 } from "./officeConfigStore";
 import { OfficeSimulation } from "./officeSimulation";
 
-// Mock simples de localStorage para ambiente Node/Vitest
-const memoryStorage = new Map<string, string>();
-const mockLocalStorage = {
-  get length() {
-    return memoryStorage.size;
-  },
-  key(index: number) {
-    return Array.from(memoryStorage.keys())[index] ?? null;
-  },
-  getItem(key: string) {
-    return memoryStorage.has(key) ? memoryStorage.get(key)! : null;
-  },
-  setItem(key: string, value: string) {
-    memoryStorage.set(key, String(value));
-  },
-  removeItem(key: string) {
-    memoryStorage.delete(key);
-  },
-  clear() {
-    memoryStorage.clear();
-  },
-};
+const EXPECTED_17_KEYS = [
+  "chefe",
+  "radar",
+  "triagem",
+  "editais",
+  "dossie_pncp",
+  "cotacao",
+  "viabilidade",
+  "documentos",
+  "propostas",
+  "lances",
+  "prazos",
+  "pos_vitoria",
+  "mercado",
+  "horasis_cockpit",
+  "memoria_relatorios",
+  "auditoria",
+  "risco",
+] as const;
 
-Object.defineProperty(globalThis, "localStorage", {
-  value: mockLocalStorage,
-  configurable: true,
-});
+function makeAuthorizedRow(userId: string): DbBrainAuthorizationRow {
+  return {
+    user_id: userId,
+    gabriel_authorized: true,
+    account_authorized: true,
+    scope: "office:full",
+    authorized_at: "2026-06-01T10:00:00.000Z",
+    revoked_at: null,
+  };
+}
 
-describe("Escritório dos Agentes — Catálogo, Isolamento por Conta e Simulação Contínua", () => {
-  beforeEach(() => {
-    memoryStorage.clear();
+function makeFreshStatusRows(
+  userId: string,
+  nowMs: number,
+  overrides?: Partial<Record<string, Partial<DbAgentStatusRow>>>
+): DbAgentStatusRow[] {
+  const iso = new Date(nowMs - 15_000).toISOString();
+  return AGENTS_CATALOG.map((def) => {
+    const patch = overrides?.[def.agentKey] || {};
+    return {
+      user_id: userId,
+      agent_key: def.agentKey,
+      agent_name: def.role,
+      role: def.role,
+      status: "idle",
+      task_id: null,
+      task_title: null,
+      message: null,
+      progress: null,
+      metadata: null,
+      last_seen_at: iso,
+      ...patch,
+    };
   });
+}
 
-  it("define exatamente os 17 cargos oficiais distribuídos nas 6 salas sem assentos sobrepostos", () => {
+describe("Escritório dos Agentes — Etapa 2 (Supabase Real, RLS, Realtime e Isolamento)", () => {
+  it("1. Mantém exatamente as 17 chaves oficiais de cargos sem duplicação", () => {
     expect(AGENTS_CATALOG).toHaveLength(17);
-
-    const ids = new Set(AGENTS_CATALOG.map((a) => a.agentId));
-    expect(ids.size).toBe(17);
-
-    const roomsUsed = new Set(AGENTS_CATALOG.map((a) => a.roomId));
-    expect(roomsUsed).toEqual(
-      new Set(["captacao", "preparo", "execucao", "suporte", "reuniao", "controle"])
-    );
-    expect(Object.keys(OFFICE_ROOMS)).toHaveLength(7); // 6 salas + visão geral
-
-    // Nenhum par de assentos sobreposto
-    for (let i = 0; i < AGENTS_CATALOG.length; i++) {
-      for (let j = i + 1; j < AGENTS_CATALOG.length; j++) {
-        const a = AGENTS_CATALOG[i];
-        const b = AGENTS_CATALOG[j];
-        const dist = Math.hypot(a.seatX - b.seatX, a.seatZ - b.seatZ);
-        expect(dist).toBeGreaterThanOrEqual(1.7);
-      }
+    expect(OFFICIAL_AGENT_KEYS).toHaveLength(17);
+    expect(new Set(OFFICIAL_AGENT_KEYS).size).toBe(17);
+    for (const key of EXPECTED_17_KEYS) {
+      expect(OFFICIAL_AGENT_KEYS).toContain(key);
     }
   });
 
-  it("isola totalmente contas distintas, rejeita e-mail como razão social, mantém cérebro desligado por padrão e limpa tudo ao sair", () => {
-    const cfgA = normalizeOfficeConfig(
+  it("2. Conta sem autorização -> Cérebro desligado, equipe sentada, sem trabalho falso e tarefas bloqueadas", () => {
+    const now = Date.now();
+    const cases: Array<DbBrainAuthorizationRow | null> = [
+      null,
+      { user_id: "u1", gabriel_authorized: false, account_authorized: true, revoked_at: null },
+      { user_id: "u1", gabriel_authorized: true, account_authorized: false, revoked_at: null },
       {
-        legalName: "EMPRESA ALFA COMERCIO LTDA",
-        cnpj: "11.111.111/0001-11",
-        accent: "#2563eb",
-        categories: ["Informática", "Periféricos"],
+        user_id: "u1",
+        gabriel_authorized: true,
+        account_authorized: true,
+        revoked_at: "2026-06-02T12:00:00.000Z",
       },
-      { userId: "user-a" }
-    );
-    saveAccountOfficeConfig(cfgA);
+    ];
 
-    const cfgB = normalizeOfficeConfig(
-      {
-        legalName: "EMPRESA BETA SERVICOS ME",
-        cnpj: "22.222.222/0001-22",
-        accent: "#dc2626",
-        categories: ["Limpeza"],
-      },
-      { userId: "user-b" }
-    );
-    saveAccountOfficeConfig(cfgB);
+    for (const authRow of cases) {
+      expect(isBrainAuthorized(authRow)).toBe(false);
+      const dbRows = makeFreshStatusRows("u1", now, {
+        radar: { status: "working", message: "Buscando no PNCP" },
+      });
+      const brainState = computeBrainState(authRow, dbRows, now);
+      expect(brainState).toBe("disabled");
+      expect(BRAIN_STATE_LABELS[brainState]).toBe("Cérebro desligado — aguardando autorização");
 
-    // Conta nova sem configuração salva recebe padrão limpo e cérebro desligado
-    const cfgNew = loadAccountOfficeConfig("user-novo", {
-      razonSocial: "usuario@email.com", // e-mail nunca pode virar razão social
-      cnpj: "",
-      address: "",
-      phone: "",
-      email: "usuario@email.com",
-      representativeName: "Usuário Teste",
-      representativeCpf: "",
-      bankDetails: "",
-    });
-    expect(cfgNew.legalName).toBe(UNREGISTERED_LEGAL_NAME_LABEL);
-    expect(cfgNew.hasRegisteredLegalName).toBe(false);
-    expect(cfgNew.brainAuthorization.enabled).toBe(false);
+      const cfg = buildOfficeConfigFromDb("u1", null, null, authRow);
+      const effective = buildEffectiveAgentStatuses(dbRows, brainState, cfg.companyId, now);
+      expect(effective).toHaveLength(17);
+      expect(effective.every((s) => s.status === "idle" && s.message === "")).toBe(true);
 
-    // Isolamento: carregar conta A não vaza nada da B e vice-versa
-    const loadedA = loadAccountOfficeConfig("user-a");
-    const loadedB = loadAccountOfficeConfig("user-b");
-    expect(loadedA.legalName).toBe("EMPRESA ALFA COMERCIO LTDA");
-    expect(loadedA.categories).toEqual(["Informática", "Periféricos"]);
-    expect(loadedB.legalName).toBe("EMPRESA BETA SERVICOS ME");
-    expect(loadedB.categories).toEqual(["Limpeza"]);
+      const sim = new OfficeSimulation(cfg, effective, brainState);
+      for (let i = 0; i < 120; i++) sim.step(0.1);
+      const snap = sim.snapshot();
+      expect(snap.totalAgents).toBe(17);
+      expect(snap.workingNow).toBe(0);
+      expect(snap.walkers).toBe(0);
+      expect(snap.seated).toBe(17);
+      expect(snap.bubbles).toBe(0);
+      expect(sim.callMeeting()).toBe(false);
 
-    // Anti-alternação: contexto sem razão social não rebaixa conta real já aplicada
-    const downgradeCandidate = createDefaultOfficeConfig({
-      accountUserId: "user-a",
-      legalName: "",
-    });
-    expect(shouldRejectContextDowngrade(loadedA, downgradeCandidate)).toBe(true);
-
-    // Ao sair da conta, limpa integralmente os dados locais do escritório
-    clearAllOfficeLocalState();
-    const afterSignOut = loadAccountOfficeConfig("user-a");
-    expect(afterSignOut.legalName).toBe(UNREGISTERED_LEGAL_NAME_LABEL);
-    expect(afterSignOut.categories).toEqual(["Categorias definidas nesta conta"]);
+      const taskCheck = buildSafeQueuedTaskInsert("u1", false, {
+        title: "Teste bloqueado",
+        agent_key: "radar",
+      });
+      expect(taskCheck.payload).toBeUndefined();
+      expect(taskCheck.error).toContain("Cérebro desligado");
+    }
   });
 
-  it("reage corretamente a status operacionais (working, blocked, error, done, idle, offline) e sinal antigo (>10 min)", () => {
-    const cfg = createDefaultOfficeConfig({
-      accountUserId: "user-status",
-      legalName: "CONTA TESTE LICITACOES LTDA",
-      cnpj: "33.333.333/0001-33",
-      stage1VisualPreview: true,
-    });
+  it("3. Conta autorizada sem status recente (> 2 min ou vazio) -> Sem sinal do cérebro e agentes offline sentados", () => {
     const now = Date.now();
-    cfg.runtimeOverrides = {
-      "auditor-qualidade": {
-        status: "blocked",
-        block_reason: "Link PNCP divergente",
-        updated_at: new Date(now).toISOString(),
-      },
-      "radar-buscas": {
+    const auth = makeAuthorizedRow("u2");
+    expect(isBrainAuthorized(auth)).toBe(true);
+
+    // Caso A: tabela agent_status vazia
+    expect(computeBrainState(auth, [], now)).toBe("no_signal");
+    expect(BRAIN_STATE_LABELS.no_signal).toBe("Sem sinal do cérebro");
+
+    // Caso B: registros com last_seen_at > 2 minutos atrás
+    const staleIso = new Date(now - AGENT_HEARTBEAT_STALE_MS - 15_000).toISOString();
+    expect(isLastSeenStale(staleIso, now)).toBe(true);
+    const staleRows: DbAgentStatusRow[] = [
+      {
+        user_id: "u2",
+        agent_key: "radar",
         status: "working",
-        updated_at: new Date(now - 15 * 60 * 1000).toISOString(), // >10 min => offline ("Sem sinal")
+        message: "Estava rodando há 3 minutos",
+        last_seen_at: staleIso,
       },
-      "cotador-manual": {
-        status: "done",
-        last_result: "Cotação fechada com 8 itens",
-        updated_at: new Date(now).toISOString(),
-      },
+    ];
+    const brainState = computeBrainState(auth, staleRows, now);
+    expect(brainState).toBe("no_signal");
+
+    const cfg = buildOfficeConfigFromDb(
+      "u2",
+      { user_id: "u2", razon_social: "EMPRESA TESTE LTDA", cnpj: "12.345.678/0001-99" },
+      null,
+      auth
+    );
+    const effective = buildEffectiveAgentStatuses(staleRows, brainState, cfg.companyId, now);
+    expect(effective).toHaveLength(17);
+    expect(effective.every((s) => s.status === "offline" && s.is_stale)).toBe(true);
+
+    const sim = new OfficeSimulation(cfg, effective, brainState);
+    for (let i = 0; i < 90; i++) sim.step(0.1);
+    const snap = sim.snapshot();
+    expect(snap.totalAgents).toBe(17);
+    expect(snap.workingNow).toBe(0);
+    expect(snap.walkers).toBe(0);
+    expect(snap.seated).toBe(17);
+    expect(sim.callMeeting()).toBe(false);
+  });
+
+  it("4. Contador exato dos 17 agentes e status misto (sinal recente vs agente expirado)", () => {
+    const now = Date.now();
+    const auth = makeAuthorizedRow("u3");
+    const staleIso = new Date(now - AGENT_HEARTBEAT_STALE_MS - 60_000).toISOString();
+    const rows = makeFreshStatusRows("u3", now, {
+      radar: { status: "working", task_title: "Varredura PNCP", message: "Consultando editais de TI" },
+      cotacao: { status: "working", task_title: "Cotação item 4", message: "Validando fornecedor" },
+      auditoria: { status: "working", task_title: "Auditoria final", message: "Revisando conformidade" },
+      propostas: { status: "waiting", message: "Aguardando aprovação do responsável" },
+      risco: { status: "working", last_seen_at: staleIso, message: "Sinal antigo" },
+    });
+
+    const brainState = computeBrainState(auth, rows, now);
+    expect(brainState).toBe("connected");
+    expect(BRAIN_STATE_LABELS[brainState]).toBe("Cérebro conectado");
+
+    const cfg = buildOfficeConfigFromDb(
+      "u3",
+      { user_id: "u3", razon_social: "ALPHA LICITACOES LTDA", cnpj: "99.888.777/0001-66" },
+      null,
+      auth
+    );
+    const effective = buildEffectiveAgentStatuses(rows, brainState, cfg.companyId, now);
+    expect(effective).toHaveLength(17);
+
+    // risco expirou (> 2 min), portanto vira offline e NÃO conta em workingNow!
+    const risco = effective.find((s) => s.agent_key === "risco")!;
+    expect(risco.status).toBe("offline");
+    expect(risco.is_stale).toBe(true);
+
+    const sim = new OfficeSimulation(cfg, effective, brainState);
+    const snap = sim.snapshot();
+    expect(snap.totalAgents).toBe(17);
+    expect(snap.workingNow).toBe(3); // radar, cotacao, auditoria
+  });
+
+  it("5. Realtime das 6 tabelas filtra por user_id, atualiza status sem reload e bloqueia vazamento de outra conta", () => {
+    const now = Date.now();
+    const registeredListeners: Array<{
+      table: string;
+      filter: string;
+      cb: (payload: any) => void;
+    }> = [];
+
+    const mockChannel: any = {
+      on: vi.fn((_event: string, opts: any, cb: (payload: any) => void) => {
+        registeredListeners.push({ table: opts.table, filter: opts.filter, cb });
+        return mockChannel;
+      }),
+      subscribe: vi.fn((cb?: (status: string) => void) => {
+        cb?.("SUBSCRIBED");
+        return mockChannel;
+      }),
     };
 
-    const statuses = defaultDemoStatusSource.getStatuses(cfg, now);
-    const auditor = statuses.find((s) => s.agent_id === "auditor-qualidade")!;
-    const radar = statuses.find((s) => s.agent_id === "radar-buscas")!;
-    const cotador = statuses.find((s) => s.agent_id === "cotador-manual")!;
+    const removeChannelMock = vi.fn().mockResolvedValue("ok");
+    const mockClient = {
+      channel: vi.fn(() => mockChannel),
+      removeChannel: removeChannelMock,
+    } as unknown as SupabaseClient;
 
-    expect(auditor.status).toBe("blocked");
-    expect(radar.status).toBe("offline");
-    expect(isAgentSignalStale(new Date(now - 15 * 60 * 1000).toISOString(), now)).toBe(true);
-    expect(resolveEffectiveAgentStatus(radar, now).message).toContain("Sem sinal");
-    expect(cotador.status).toBe("done");
+    let statuses: DbAgentStatusRow[] = [];
+    let channelStatus = "connecting";
 
-    const sim = new OfficeSimulation(cfg, statuses, {}, 42);
-    expect(sim.statusDisplayFor(sim.agents[15])).toContain("Bloqueado");
-    expect(sim.statusDisplayFor(sim.agents[1])).toBe("Sem sinal");
-    expect(sim.statusDisplayFor(sim.agents[5])).toContain("Concluído");
-  });
-
-  it("executa simulação contínua de 5 minutos (300s) + Reunião agora com 0 travessias de vidro, 0 invasões de obstáculos e separação segura", () => {
-    const cfg = createDefaultOfficeConfig({
-      accountUserId: "user-sim",
-      legalName: "SIMULACAO CONTINUA LTDA",
-      cnpj: "44.444.444/0001-44",
-      stage1VisualPreview: true,
+    const unsubscribe = subscribeOfficeRealtime(mockClient, "conta-A", {
+      onDadosEmpresa: vi.fn(),
+      onBrainAuth: vi.fn(),
+      onOfficeConfig: vi.fn(),
+      onAgentStatus: (eventType, newRow, oldRow) => {
+        statuses = applyRealtimeListChange(
+          statuses,
+          eventType,
+          newRow,
+          oldRow,
+          (r) => r?.agent_key ?? null
+        );
+      },
+      onAgentTask: vi.fn(),
+      onAgentEvent: vi.fn(),
+      onChannelStatus: (st) => {
+        channelStatus = st;
+      },
     });
-    const statuses = defaultDemoStatusSource.getStatuses(cfg);
-    const sim = new OfficeSimulation(cfg, statuses, {}, 12345);
 
-    // 1. Primeiros 120 segundos de rotina normal + rondas
-    sim.stepSeconds(120);
+    // Verifica que todas as 6 tabelas foram assinadas com filter user_id=eq.conta-A
+    const tables = registeredListeners.map((l) => l.table).sort();
+    expect(tables).toEqual([
+      "agent_brain_authorizations",
+      "agent_events",
+      "agent_office_config",
+      "agent_status",
+      "agent_tasks",
+      "dados_empresa",
+    ]);
+    expect(registeredListeners.every((l) => l.filter === "user_id=eq.conta-A")).toBe(true);
+    expect(channelStatus).toBe("subscribed");
 
-    // 2. Chama Reunião agora e avança mais 180 segundos (total 5 minutos contínuos)
-    const meetingStarted = sim.callMeeting();
-    expect(meetingStarted).toBe(true);
-    const snap = sim.stepSeconds(180);
+    const statusListener = registeredListeners.find((l) => l.table === "agent_status")!;
 
-    expect(snap.companySelectorPresent).toBe(false);
-    expect(snap.agents).toHaveLength(17);
+    // Simula INSERT real em agent_status para conta-A
+    statusListener.cb({
+      eventType: "INSERT",
+      new: {
+        user_id: "conta-A",
+        agent_key: "cotacao",
+        status: "working",
+        task_id: "t-100",
+        task_title: "Cotar lote 3",
+        message: "Levando cotação validada ao Auditor de Qualidade",
+        metadata: { target_agent_key: "auditoria" },
+        last_seen_at: new Date(now).toISOString(),
+      },
+      old: null,
+    });
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].status).toBe("working");
+
+    // Simula evento indevido de outra conta (conta-B) -> ignorado pela defesa em profundidade
+    statusListener.cb({
+      eventType: "INSERT",
+      new: {
+        user_id: "conta-B",
+        agent_key: "radar",
+        status: "working",
+        message: "Dados sigilosos de outra empresa",
+        last_seen_at: new Date(now).toISOString(),
+      },
+      old: null,
+    });
+    expect(statuses).toHaveLength(1);
+    expect(statuses.some((s) => s.user_id === "conta-B")).toBe(false);
+
+    // Verifica que a cena reage com balão real + deslocamento coerente sem loop infinito
+    const auth = makeAuthorizedRow("conta-A");
+    const cfg = buildOfficeConfigFromDb(
+      "conta-A",
+      { user_id: "conta-A", razon_social: "CONTA A LTDA", cnpj: "11.111.111/0001-11" },
+      null,
+      auth
+    );
+    const effective = buildEffectiveAgentStatuses(statuses, "connected", cfg.companyId, now);
+    const sim = new OfficeSimulation(cfg, effective, "connected");
+    const cotador = sim.agents.find((a) => a.agentKey === "cotacao")!;
+    expect(cotador.bubbleText).toContain("Levando cotação validada");
+
+    // Avança a simulação: realiza o deslocamento coerente até auditoria, volta à mesa e para sem loop
+    for (let i = 0; i < 450; i++) sim.step(0.1);
+    const snap = sim.snapshot();
+    expect(snap.stats.tripsStarted).toBe(1);
+    expect(snap.stats.tripsCompleted).toBe(1);
     expect(snap.stats.glassCrossings).toBe(0);
     expect(snap.stats.obstacleHits).toBe(0);
-    expect(snap.stats.tripsCompleted).toBeGreaterThan(0);
-    expect(snap.stats.patrols).toBeGreaterThan(0);
+    expect(cotador.mode).toBe("sit");
+
+    // Reenvio do mesmo status/tarefa não reinicia caminhada em loop
+    sim.syncFromSupabase(cfg, effective, "connected");
+    for (let i = 0; i < 100; i++) sim.step(0.1);
+    expect(sim.snapshot().stats.tripsStarted).toBe(1);
+
+    // Remoção limpa de canais ao sair / trocar de conta
+    unsubscribe();
+    expect(removeChannelMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("6. Fila de tarefas cria apenas status queued com user_id da sessão e cancela somente queued", async () => {
+    const insertedPayloads: any[] = [];
+    const updateCalls: Array<{ payload: any; eqs: Array<[string, any]> }> = [];
+
+    const mockClient = {
+      from: vi.fn((table: string) => {
+        if (table !== "agent_tasks") throw new Error("unexpected table");
+        return {
+          insert: (rows: any[]) => {
+            insertedPayloads.push(rows[0]);
+            return {
+              select: () => ({
+                single: async () => ({
+                  data: { id: "task-1", created_at: "2026-06-01T12:00:00Z", ...rows[0] },
+                  error: null,
+                }),
+              }),
+            };
+          },
+          update: (payload: any) => {
+            const eqs: Array<[string, any]> = [];
+            const chain: any = {
+              eq: (col: string, val: any) => {
+                eqs.push([col, val]);
+                return chain;
+              },
+              select: () => ({
+                maybeSingle: async () => {
+                  updateCalls.push({ payload, eqs });
+                  return {
+                    data: {
+                      id: "task-1",
+                      user_id: "user-abc",
+                      title: "Buscar editais",
+                      status: "cancelled",
+                      created_at: "2026-06-01T12:00:00Z",
+                    },
+                    error: null,
+                  };
+                },
+              }),
+            };
+            return chain;
+          },
+        };
+      }),
+    } as unknown as SupabaseClient;
+
+    // Bloqueia criação se cérebro não autorizado
+    const blocked = await createQueuedTaskInSupabase(mockClient, "user-abc", false, {
+      title: "Tentar criar sem autorização",
+    });
+    expect(blocked.task).toBeNull();
+    expect(blocked.error).toContain("Cérebro desligado");
+    expect(insertedPayloads).toHaveLength(0);
+
+    // Permite criar se cérebro autorizado — força status queued e user_id=requested_by=session
+    const created = await createQueuedTaskInSupabase(mockClient, "user-abc", true, {
+      title: "Analisar edital 12/2026",
+      description: "Verificar exigências técnicas",
+      agent_key: "editais",
+      priority: 2,
+    });
+    expect(created.error).toBeNull();
+    expect(created.task?.status).toBe("queued");
+    expect(insertedPayloads[0]).toEqual({
+      user_id: "user-abc",
+      requested_by: "user-abc",
+      title: "Analisar edital 12/2026",
+      description: "Verificar exigências técnicas",
+      agent_key: "editais",
+      priority: 2,
+      status: "queued",
+    });
+
+    // Cancelamento permitido somente para queued
+    const queuedTask: DbAgentTaskRow = {
+      id: "task-1",
+      user_id: "user-abc",
+      title: "Analisar edital 12/2026",
+      status: "queued",
+      created_at: "2026-06-01T12:00:00Z",
+    };
+    expect(canCancelAgentTask(queuedTask)).toBe(true);
+    const cancelled = await cancelQueuedTaskInSupabase(mockClient, "user-abc", queuedTask);
+    expect(cancelled.error).toBeNull();
+    expect(cancelled.task?.status).toBe("cancelled");
+    expect(updateCalls[0].payload).toEqual({ status: "cancelled" });
+    expect(updateCalls[0].eqs).toEqual([
+      ["id", "task-1"],
+      ["user_id", "user-abc"],
+      ["status", "queued"],
+    ]);
+
+    // Recusa cancelar tarefa em execução ou concluída
+    const runningTask: DbAgentTaskRow = { ...queuedTask, status: "running" };
+    const completedTask: DbAgentTaskRow = { ...queuedTask, status: "completed" };
+    expect(canCancelAgentTask(runningTask)).toBe(false);
+    expect(canCancelAgentTask(completedTask)).toBe(false);
+    const resRunning = await cancelQueuedTaskInSupabase(mockClient, "user-abc", runningTask);
+    expect(resRunning.task).toBeNull();
+    expect(resRunning.error).toContain("queued");
+  });
+
+  it("7. Carregamento inicial consulta todas as 6 tabelas filtrando por user_id e usando razon_social real", async () => {
+    const queries: Array<{ table: string; selectCols: string; eqs: Array<[string, any]> }> = [];
+
+    const mockClient = {
+      from: vi.fn((table: string) => {
+        const record = { table, selectCols: "", eqs: [] as Array<[string, any]> };
+        queries.push(record);
+        const chain: any = {
+          select: (cols: string) => {
+            record.selectCols = cols;
+            return chain;
+          },
+          eq: (col: string, val: any) => {
+            record.eqs.push([col, val]);
+            return chain;
+          },
+          order: () => chain,
+          limit: () => Promise.resolve({ data: [], error: null }),
+          maybeSingle: () => {
+            if (table === "dados_empresa") {
+              return Promise.resolve({
+                data: {
+                  user_id: "uid-99",
+                  razon_social: "SILVA & GOMES COMERCIO LTDA",
+                  cnpj: "04.555.666/0001-22",
+                  email: "contato@silvagomes.com.br",
+                } satisfies DbDadosEmpresaRow,
+                error: null,
+              });
+            }
+            return Promise.resolve({ data: null, error: null });
+          },
+          then: (resolve: any) => resolve({ data: [], error: null }),
+        };
+        return chain;
+      }),
+    } as unknown as SupabaseClient;
+
+    const res = await fetchInitialOfficeData(mockClient, "uid-99");
+    expect(res.error).toBeNull();
+    expect(res.data.empresa?.razon_social).toBe("SILVA & GOMES COMERCIO LTDA");
+    expect(queries).toHaveLength(6);
+    for (const q of queries) {
+      expect(q.eqs).toContainEqual(["user_id", "uid-99"]);
+    }
+    const empQuery = queries.find((q) => q.table === "dados_empresa")!;
+    expect(empQuery.selectCols).toContain("razon_social");
+
+    // Empresa sem razão social -> nunca inventa nome e nunca usa e-mail no lugar
+    const cfgEmpty = buildOfficeConfigFromDb(
+      "uid-sem-empresa",
+      { user_id: "uid-sem-empresa", razon_social: "", cnpj: "", email: "dono@exemplo.com" },
+      null,
+      null
+    );
+    expect(cfgEmpty.hasRegisteredLegalName).toBe(false);
+    expect(cfgEmpty.legalName).toBe("");
+    expect(cfgEmpty.hasRegisteredCnpj).toBe(false);
+  });
+
+  it("8. Salvar configurações grava diretamente em public.agent_office_config com upsert por user_id", async () => {
+    const upserts: Array<{ rows: any[]; opts: any }> = [];
+    const mockClient = {
+      from: vi.fn((table: string) => {
+        expect(table).toBe("agent_office_config");
+        return {
+          upsert: (rows: any[], opts: any) => {
+            upserts.push({ rows, opts });
+            return {
+              select: () => ({
+                maybeSingle: async () => ({ data: rows[0], error: null }),
+              }),
+            };
+          },
+        };
+      }),
+    } as unknown as SupabaseClient;
+
+    const res = await saveOfficeConfigInSupabase(mockClient, "uid-cfg", {
+      logoUrl: "javascript:alert(1)", // deve ser descartada pelo sanitizador
+      accent: "#11aa77",
+      accent2: "#ffaa00",
+      approverName: "Maria Diretora",
+      schedule: "08h às 18h",
+      routines: ["Varredura diária 08h"],
+      categories: ["Informática", "Mobiliário"],
+      rules: ["Somente margem >= 22%"],
+      screenLines: ["Margem >= 22%"],
+      movement: { maxWalkers: 4, pace: 1.05, patrolIntervalSec: 120 },
+      agentSectors: {},
+    });
+
+    expect(res.error).toBeNull();
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0].opts).toEqual({ onConflict: "user_id" });
+    expect(upserts[0].rows[0].user_id).toBe("uid-cfg");
+    expect(upserts[0].rows[0].config.logoUrl).toBe("");
+    expect(upserts[0].rows[0].config.accent).toBe("#11aa77");
+  });
+
+  it("9. Limpeza de logout/troca de conta remove todos os canais Realtime ativos", () => {
+    const removeChannel = vi.fn().mockResolvedValue("ok");
+    const mockChannel: any = {
+      on: vi.fn().mockReturnThis(),
+      subscribe: vi.fn().mockReturnThis(),
+    };
+    const mockClient = {
+      channel: vi.fn(() => mockChannel),
+      removeChannel,
+    } as unknown as SupabaseClient;
+
+    subscribeOfficeRealtime(mockClient, "conta-1", {
+      onDadosEmpresa: vi.fn(),
+      onBrainAuth: vi.fn(),
+      onOfficeConfig: vi.fn(),
+      onAgentStatus: vi.fn(),
+      onAgentTask: vi.fn(),
+      onAgentEvent: vi.fn(),
+    });
+
+    removeAllOfficeRealtimeChannels();
+    expect(removeChannel).toHaveBeenCalledTimes(1);
+
+    // Chamar clearAllOfficeLocalState após já limpo não quebra
+    clearAllOfficeLocalState();
+    expect(removeChannel).toHaveBeenCalledTimes(1);
+  });
+
+  it("10. Reunião agora só executa com cérebro conectado e sem atravessar paredes/vidros", () => {
+    const now = Date.now();
+    const auth = makeAuthorizedRow("u-meet");
+    const rows = makeFreshStatusRows("u-meet", now, {
+      chefe: { status: "working", message: "Iniciando alinhamento" },
+    });
+    const cfg = buildOfficeConfigFromDb(
+      "u-meet",
+      { user_id: "u-meet", razon_social: "REUNIAO SEGURA LTDA", cnpj: "22.333.444/0001-55" },
+      null,
+      auth
+    );
+    const effective = buildEffectiveAgentStatuses(rows, "connected", cfg.companyId, now);
+    const sim = new OfficeSimulation(cfg, effective, "connected");
+
+    expect(sim.callMeeting()).toBe(true);
+    for (let i = 0; i < 650; i++) sim.step(0.1);
+    const snap = sim.snapshot();
     expect(snap.stats.meetings).toBe(1);
-    expect(snap.stats.bubblesShown).toBeGreaterThan(0);
-    expect(snap.stats.maxBubbles).toBeLessThanOrEqual(2);
-    expect(snap.stats.maxCluster).toBeLessThanOrEqual(4);
-    expect(snap.stats.minFreeDistance).toBeGreaterThanOrEqual(0.45);
-    // Após os 180s pós-reunião, a reunião já terminou e ninguém ficou preso em modo meetSit
-    expect(snap.meeting).toBe(false);
-    expect(snap.agents.filter((a) => a.mode === "meetSit")).toHaveLength(0);
+    expect(snap.stats.glassCrossings).toBe(0);
+    expect(snap.stats.obstacleHits).toBe(0);
   });
 });

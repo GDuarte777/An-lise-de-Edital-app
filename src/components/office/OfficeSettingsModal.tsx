@@ -1,130 +1,61 @@
 import React, { useEffect, useState } from "react";
-import { X, RotateCcw, Save, Building2, ListChecks, Cpu, Activity } from "lucide-react";
 import {
-  AGENTS_CATALOG,
-  AGENT_STATUS_LABELS,
-  AgentRuntimeStatus,
-  AgentStatusKind,
-  OfficeCompanyConfig,
-} from "../../office/types";
-import { UNREGISTERED_LEGAL_NAME_LABEL } from "../../office/officeConfigStore";
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  ExternalLink,
+  RotateCcw,
+  Save,
+  Upload,
+  X,
+} from "lucide-react";
+import { EditableOfficeConfigPayload, OfficeCompanyConfig } from "../../office/types";
+import { extractEditableConfig } from "../../office/officeConfigStore";
 
 interface OfficeSettingsModalProps {
   open: boolean;
   onClose: () => void;
   config: OfficeCompanyConfig;
-  statuses: AgentRuntimeStatus[];
-  onSaveConfig: (updater: (prev: OfficeCompanyConfig) => OfficeCompanyConfig) => void;
-  onResetConfig: () => void;
+  onSave: (editable: EditableOfficeConfigPayload) => Promise<{ ok: boolean; error?: string }>;
+  onReset: () => Promise<{ ok: boolean; error?: string }>;
+  onNavigateToCompanyDocs?: () => void;
 }
 
-type SettingsTab = "identity" | "rules" | "brain" | "simulator";
+type SettingsTab = "visual" | "rules" | "movement";
 
-const ALL_STATUS_KINDS: AgentStatusKind[] = [
-  "working",
-  "waiting",
-  "blocked",
-  "error",
-  "done",
-  "idle",
-  "offline",
-];
-
-function linesToArray(text: string, fallback: string[]): string[] {
-  const arr = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  return arr.length ? arr : fallback;
-}
-
-export default function OfficeSettingsModal({
+export const OfficeSettingsModal: React.FC<OfficeSettingsModalProps> = ({
   open,
   onClose,
   config,
-  statuses,
-  onSaveConfig,
-  onResetConfig,
-}: OfficeSettingsModalProps) {
-  const [tab, setTab] = useState<SettingsTab>("identity");
-
-  // Identity & Screen fields
-  const [legalName, setLegalName] = useState("");
-  const [cnpj, setCnpj] = useState("");
-  const [accent, setAccent] = useState("#0e9f7a");
-  const [accent2, setAccent2] = useState("#f5b942");
-  const [logoUrl, setLogoUrl] = useState("");
-  const [approverName, setApproverName] = useState("");
-  const [schedule, setSchedule] = useState("");
-  const [screenLinesText, setScreenLinesText] = useState("");
-
-  // Rules, Categories, Routines
-  const [rulesText, setRulesText] = useState("");
-  const [categoriesText, setCategoriesText] = useState("");
-  const [routinesText, setRoutinesText] = useState("");
-
-  // Brain & Movement
-  const [stage1VisualPreview, setStage1VisualPreview] = useState(true);
-  const [brainEnabled, setBrainEnabled] = useState(false);
-  const [authorizedBy, setAuthorizedBy] = useState("");
-  const [scope, setScope] = useState("");
-  const [maxWalkers, setMaxWalkers] = useState(3);
-  const [pace, setPace] = useState(1);
-  const [patrolIntervalSec, setPatrolIntervalSec] = useState(120);
-
-  // Stage 1 Agent Runtime Status Simulator
-  const [simAgentId, setSimAgentId] = useState<string>(AGENTS_CATALOG[0].agentId);
-  const [simStatus, setSimStatus] = useState<AgentStatusKind>("working");
-  const [simTask, setSimTask] = useState("");
-  const [simDispute, setSimDispute] = useState("");
-  const [simProgress, setSimProgress] = useState<string>("");
-  const [simMessage, setSimMessage] = useState("");
-  const [simBlockReason, setSimBlockReason] = useState("");
-  const [simLastResult, setSimLastResult] = useState("");
-
-  const [feedback, setFeedback] = useState<string | null>(null);
+  onSave,
+  onReset,
+  onNavigateToCompanyDocs,
+}) => {
+  const [tab, setTab] = useState<SettingsTab>("visual");
+  const [draft, setDraft] = useState<EditableOfficeConfigPayload>(() =>
+    extractEditableConfig(config)
+  );
+  const [rulesText, setRulesText] = useState(() => config.rules.join("\n"));
+  const [categoriesText, setCategoriesText] = useState(() => config.categories.join("\n"));
+  const [routinesText, setRoutinesText] = useState(() => config.routines.join("\n"));
+  const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setLegalName(config.legalName === UNREGISTERED_LEGAL_NAME_LABEL ? "" : config.legalName);
-    setCnpj(config.cnpj);
-    setAccent(config.accent);
-    setAccent2(config.accent2);
-    setLogoUrl(config.logoUrl);
-    setApproverName(config.approverName);
-    setSchedule(config.schedule);
-    setScreenLinesText(config.screenLines.join("\n"));
-    setRulesText(config.rules.join("\n"));
-    setCategoriesText(config.categories.join("\n"));
-    setRoutinesText(config.routines.join("\n"));
-    setStage1VisualPreview(config.stage1VisualPreview);
-    setBrainEnabled(config.brainAuthorization.enabled);
-    setAuthorizedBy(config.brainAuthorization.authorizedBy);
-    setScope(config.brainAuthorization.scope);
-    setMaxWalkers(config.movement.maxWalkers);
-    setPace(config.movement.pace);
-    setPatrolIntervalSec(config.movement.patrolIntervalSec);
+    const base = extractEditableConfig(config);
+    setDraft(base);
+    setRulesText(base.rules.join("\n"));
+    setCategoriesText(base.categories.join("\n"));
+    setRoutinesText(base.routines.join("\n"));
     setFeedback(null);
   }, [open, config]);
 
   useEffect(() => {
     if (!open) return;
-    const st = statuses.find((s) => s.agent_id === simAgentId);
-    if (st) {
-      setSimStatus(st.status);
-      setSimTask(st.current_task || "");
-      setSimDispute(st.dispute_label || "");
-      setSimProgress(typeof st.progress === "number" ? String(st.progress) : "");
-      setSimMessage(st.message || "");
-      setSimBlockReason(st.block_reason || "");
-      setSimLastResult(st.last_result || "");
-    }
-  }, [open, simAgentId, statuses]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -132,616 +63,456 @@ export default function OfficeSettingsModal({
 
   if (!open) return null;
 
-  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const parseLines = (text: string, max: number) =>
+    text
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, max);
+
+  const handleLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 400_000) {
-      setFeedback("Selecione uma imagem de logo com até 400 KB.");
+      setFeedback({ type: "err", text: "A imagem da logo deve ter no máximo 400 KB." });
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        setLogoUrl(reader.result);
-        setFeedback("Logo carregada. Clique em Salvar alterações para aplicar.");
+        setDraft((prev) => ({ ...prev, logoUrl: reader.result as string }));
+        setFeedback(null);
       }
     };
     reader.readAsDataURL(file);
   };
 
-  const handleSaveGeneral = () => {
-    const cleanLegal = legalName.trim();
-    if (cleanLegal.includes("@")) {
-      setFeedback("Informe a razão social conforme o CNPJ — não utilize e-mail.");
+  const handleSave = async () => {
+    if (saving || resetting) return;
+    setSaving(true);
+    setFeedback(null);
+
+    const payload: EditableOfficeConfigPayload = {
+      ...draft,
+      rules: parseLines(rulesText, 10),
+      categories: parseLines(categoriesText, 14),
+      routines: parseLines(routinesText, 8),
+      screenLines: [0, 1, 2, 3].map((i) => (draft.screenLines[i] || "").trim()).filter(Boolean),
+    };
+
+    const res = await onSave(payload);
+    setSaving(false);
+
+    if (!res.ok) {
+      setFeedback({
+        type: "err",
+        text: res.error || "Não foi possível salvar no Supabase.",
+      });
       return;
     }
-
-    onSaveConfig((prev) => ({
-      ...prev,
-      legalName: cleanLegal || prev.legalName,
-      cnpj: cnpj.trim(),
-      accent,
-      accent2,
-      logoUrl: logoUrl.trim(),
-      approverName: approverName.trim() || "responsável pela conta",
-      schedule: schedule.trim() || prev.schedule,
-      screenLines: linesToArray(screenLinesText, prev.screenLines).slice(0, 4),
-      rules: linesToArray(rulesText, prev.rules).slice(0, 10),
-      categories: linesToArray(categoriesText, prev.categories).slice(0, 14),
-      routines: linesToArray(routinesText, prev.routines).slice(0, 8),
-      stage1VisualPreview,
-      movement: {
-        maxWalkers,
-        pace,
-        patrolIntervalSec,
-      },
-      brainAuthorization: {
-        enabled: brainEnabled,
-        authorizedBy: authorizedBy.trim(),
-        scope: scope.trim(),
-        authorizedAt: brainEnabled
-          ? prev.brainAuthorization.authorizedAt || new Date().toISOString()
-          : "",
-      },
-    }));
-
-    setFeedback("Configurações salvas para esta conta e aplicadas na cena 3D.");
-  };
-
-  const handleApplyAgentSimulation = (simulateStaleSignal = false) => {
-    const parsedProgress =
-      simProgress.trim() === "" ? null : Math.max(0, Math.min(100, Number(simProgress)));
-    const updatedAt = simulateStaleSignal
-      ? new Date(Date.now() - 20 * 60 * 1000).toISOString()
-      : new Date().toISOString();
-
-    onSaveConfig((prev) => ({
-      ...prev,
-      runtimeOverrides: {
-        ...prev.runtimeOverrides,
-        [simAgentId]: {
-          status: simulateStaleSignal ? "working" : simStatus,
-          current_task: simTask.trim(),
-          dispute_label: simDispute.trim() || null,
-          progress: Number.isFinite(parsedProgress as number) ? parsedProgress : null,
-          message: simMessage.trim(),
-          block_reason: simBlockReason.trim() || null,
-          last_result: simLastResult.trim() || null,
-          updated_at: updatedAt,
-        },
-      },
-    }));
-
-    setFeedback(
-      simulateStaleSignal
-        ? "Sinal antigo (>10 min) simulado: o agente passou automaticamente para 'Sem sinal'."
-        : "Status de teste aplicado ao agente selecionado na cena 3D."
-    );
-  };
-
-  const handleClearAgentSimulation = () => {
-    onSaveConfig((prev) => {
-      const nextOv = { ...prev.runtimeOverrides };
-      delete nextOv[simAgentId];
-      return { ...prev, runtimeOverrides: nextOv };
+    setFeedback({
+      type: "ok",
+      text: "Configurações salvas em agent_office_config no Supabase da sua conta.",
     });
-    setFeedback("Simulação deste agente removida (voltou ao padrão da conta).");
+  };
+
+  const handleReset = async () => {
+    if (saving || resetting) return;
+    setResetting(true);
+    setFeedback(null);
+    const res = await onReset();
+    setResetting(false);
+    if (!res.ok) {
+      setFeedback({
+        type: "err",
+        text: res.error || "Não foi possível restaurar os padrões.",
+      });
+      return;
+    }
+    setFeedback({ type: "ok", text: "Configurações padrão restauradas no Supabase." });
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="office-settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+      onClick={onClose}
     >
-      <div className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl overflow-hidden">
-        {/* Cabeçalho */}
-        <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-6 py-4">
-          <div>
-            <h2 id="office-settings-title" className="text-base font-bold text-white">
-              Configurações do Escritório desta Conta
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Todas as alterações ficam isoladas nesta conta autenticada e atualizam o telão e a equipe imediatamente.
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Configurações do escritório da conta"
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[90%] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0b1322] text-slate-100 shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-white">Configurações do Escritório</h2>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Gravadas diretamente em{" "}
+              <code className="rounded bg-white/5 px-1 text-[11px] text-emerald-300">
+                agent_office_config
+              </code>{" "}
+              para a conta autenticada.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:bg-slate-700 hover:text-white cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
             aria-label="Fechar configurações"
           >
             <X className="size-4" />
           </button>
         </div>
 
-        {/* Abas internas */}
-        <div className="flex flex-wrap gap-1.5 border-b border-slate-800 bg-slate-950/60 px-6 py-2.5">
-          {[
-            { id: "identity" as const, label: "Identidade & Telão", icon: Building2 },
-            { id: "rules" as const, label: "Regras & Categorias", icon: ListChecks },
-            { id: "brain" as const, label: "Cérebro & Movimento", icon: Cpu },
-            { id: "simulator" as const, label: "Testar Status (Etapa 1)", icon: Activity },
-          ].map((item) => (
+        {/* Tabs */}
+        <div className="flex items-center gap-1 border-b border-white/10 bg-[#080f1c] px-5 py-2">
+          {(
+            [
+              { id: "visual", label: "Visual & Telão" },
+              { id: "rules", label: "Regras & Categorias" },
+              { id: "movement", label: "Movimentação" },
+            ] as const
+          ).map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                 tab === item.id
-                  ? "bg-emerald-600 text-white"
-                  : "border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                  ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/40"
+                  : "text-slate-400 hover:bg-white/5 hover:text-white border border-transparent"
               }`}
             >
-              <item.icon className="size-3.5" />
               {item.label}
             </button>
           ))}
         </div>
 
-        {/* Corpo rolável */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {feedback && (
-            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2.5 text-emerald-200 font-medium">
-              {feedback}
+            <div
+              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                feedback.type === "ok"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                  : "border-red-500/40 bg-red-500/10 text-red-200"
+              }`}
+            >
+              {feedback.type === "ok" ? (
+                <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              )}
+              <span>{feedback.text}</span>
             </div>
           )}
 
-          {tab === "identity" && (
+          {tab === "visual" && (
             <div className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Razão Social (exata conforme CNPJ)
-                  </span>
-                  <input
-                    type="text"
-                    value={legalName}
-                    onChange={(e) => setLegalName(e.target.value)}
-                    placeholder="Ex.: EMPRESA EXEMPLO LTDA"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">CNPJ</span>
-                  <input
-                    type="text"
-                    value={cnpj}
-                    onChange={(e) => setCnpj(e.target.value)}
-                    placeholder="00.000.000/0001-00"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-3">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Cor primária</span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={accent}
-                      onChange={(e) => setAccent(e.target.value)}
-                      className="h-9 w-12 rounded border border-slate-700 bg-slate-950 cursor-pointer"
-                    />
-                    <input
-                      type="text"
-                      value={accent}
-                      onChange={(e) => setAccent(e.target.value)}
-                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-slate-100"
-                    />
+              {/* Identidade somente leitura vinda de dados_empresa */}
+              <div className="rounded-xl border border-white/10 bg-[#101a2d] p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <Building2 className="size-4 text-emerald-400" />
+                    Empresa da conta (somente leitura · dados_empresa)
                   </div>
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Cor secundária</span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={accent2}
-                      onChange={(e) => setAccent2(e.target.value)}
-                      className="h-9 w-12 rounded border border-slate-700 bg-slate-950 cursor-pointer"
-                    />
-                    <input
-                      type="text"
-                      value={accent2}
-                      onChange={(e) => setAccent2(e.target.value)}
-                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-slate-100"
-                    />
-                  </div>
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Responsável / Aprovador</span>
-                  <input
-                    type="text"
-                    value={approverName}
-                    onChange={(e) => setApproverName(e.target.value)}
-                    placeholder="Ex.: Gabriel"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Logo da empresa (upload opcional)</span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={handleLogoFileChange}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-300 file:mr-2 file:rounded file:border-0 file:bg-slate-800 file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-slate-100"
-                  />
-                  {logoUrl && (
+                  {onNavigateToCompanyDocs && (
                     <button
                       type="button"
-                      onClick={() => setLogoUrl("")}
-                      className="text-[11px] text-rose-400 hover:underline cursor-pointer"
+                      onClick={() => {
+                        onClose();
+                        onNavigateToCompanyDocs();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/10"
                     >
-                      Remover logo atual
+                      Editar em Certidões &amp; Habilitação
+                      <ExternalLink className="size-3" />
                     </button>
                   )}
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Horários da rotina</span>
-                  <input
-                    type="text"
-                    value={schedule}
-                    onChange={(e) => setSchedule(e.target.value)}
-                    placeholder="Ex.: Rodadas às 11:00 e 18:00"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
+                  <div className="rounded-lg bg-[#09111f] px-3 py-2">
+                    <span className="block text-[10px] text-slate-400">Razão Social</span>
+                    <strong className={config.hasRegisteredLegalName ? "text-white" : "text-amber-300"}>
+                      {config.hasRegisteredLegalName
+                        ? config.legalName
+                        : "Não cadastrada — preencha em Certidões & Habilitação"}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-[#09111f] px-3 py-2">
+                    <span className="block text-[10px] text-slate-400">CNPJ</span>
+                    <strong className={config.hasRegisteredCnpj ? "text-white" : "text-amber-300"}>
+                      {config.hasRegisteredCnpj ? config.cnpj : "Não cadastrado"}
+                    </strong>
+                  </div>
+                </div>
               </div>
 
-              <label className="block space-y-1.5">
-                <span className="font-semibold text-slate-300">
-                  Linhas do Telão da Sala de Reunião (máximo 4 linhas, 1 por linha)
-                </span>
-                <textarea
-                  rows={4}
-                  value={screenLinesText}
-                  onChange={(e) => setScreenLinesText(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 leading-relaxed focus:border-emerald-500 focus:outline-none"
-                />
-              </label>
+              {/* Cores */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Cor principal do escritório
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={draft.accent}
+                      onChange={(e) => setDraft((p) => ({ ...p, accent: e.target.value }))}
+                      className="h-9 w-12 cursor-pointer rounded border border-white/15 bg-transparent"
+                    />
+                    <input
+                      type="text"
+                      value={draft.accent}
+                      onChange={(e) => setDraft((p) => ({ ...p, accent: e.target.value }))}
+                      className="flex-1 rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 font-mono text-xs text-white"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Cor secundária (destaque)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={draft.accent2}
+                      onChange={(e) => setDraft((p) => ({ ...p, accent2: e.target.value }))}
+                      className="h-9 w-12 cursor-pointer rounded border border-white/15 bg-transparent"
+                    />
+                    <input
+                      type="text"
+                      value={draft.accent2}
+                      onChange={(e) => setDraft((p) => ({ ...p, accent2: e.target.value }))}
+                      className="flex-1 rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 font-mono text-xs text-white"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Logo */}
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  Logo da empresa (URL HTTPS autorizada ou upload local)
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={draft.logoUrl}
+                    onChange={(e) => setDraft((p) => ({ ...p, logoUrl: e.target.value }))}
+                    placeholder="https://horasis.vercel.app/... ou envie PNG/JPG"
+                    className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+                  />
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10">
+                    <Upload className="size-3.5" />
+                    Enviar imagem
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleLogoFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Responsável & agenda */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Responsável pelas aprovações
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.approverName}
+                    onChange={(e) => setDraft((p) => ({ ...p, approverName: e.target.value }))}
+                    className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Horários / rotina operacional
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.schedule}
+                    onChange={(e) => setDraft((p) => ({ ...p, schedule: e.target.value }))}
+                    className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              {/* Linhas do telão 3D */}
+              <div className="space-y-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  4 linhas exibidas no telão principal da sala de reunião
+                </label>
+                {[0, 1, 2, 3].map((idx) => (
+                  <input
+                    key={idx}
+                    type="text"
+                    value={draft.screenLines[idx] || ""}
+                    onChange={(e) => {
+                      const next = [0, 1, 2, 3].map((k) =>
+                        k === idx ? e.target.value : draft.screenLines[k] || ""
+                      );
+                      setDraft((p) => ({ ...p, screenLines: next }));
+                    }}
+                    placeholder={`Linha ${idx + 1} do telão`}
+                    className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+                  />
+                ))}
+              </div>
             </div>
           )}
 
           {tab === "rules" && (
             <div className="space-y-4">
-              <label className="block space-y-1.5">
-                <span className="font-semibold text-slate-300">
-                  Regras e critérios de aprovação desta conta (1 por linha)
-                </span>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  Regras de negócio (uma por linha, até 10)
+                </label>
                 <textarea
                   rows={5}
                   value={rulesText}
                   onChange={(e) => setRulesText(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 leading-relaxed focus:border-emerald-500 focus:outline-none"
+                  className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-2 text-xs text-white"
                 />
-              </label>
+              </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Categorias acompanhadas (1 por linha)
-                  </span>
-                  <textarea
-                    rows={5}
-                    value={categoriesText}
-                    onChange={(e) => setCategoriesText(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 leading-relaxed focus:border-emerald-500 focus:outline-none"
-                  />
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  Categorias priorizadas (uma por linha, até 14)
                 </label>
+                <textarea
+                  rows={4}
+                  value={categoriesText}
+                  onChange={(e) => setCategoriesText(e.target.value)}
+                  className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-2 text-xs text-white"
+                />
+              </div>
 
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Rotinas e horários (1 por linha)
-                  </span>
-                  <textarea
-                    rows={5}
-                    value={routinesText}
-                    onChange={(e) => setRoutinesText(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 leading-relaxed focus:border-emerald-500 focus:outline-none"
-                  />
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  Rotinas operacionais (uma por linha, até 8)
                 </label>
+                <textarea
+                  rows={3}
+                  value={routinesText}
+                  onChange={(e) => setRoutinesText(e.target.value)}
+                  className="w-full rounded-lg border border-white/15 bg-[#09111f] px-3 py-2 text-xs text-white"
+                />
               </div>
             </div>
           )}
 
-          {tab === "brain" && (
+          {tab === "movement" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
-                <label className="flex items-start gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={stage1VisualPreview}
-                    onChange={(e) => setStage1VisualPreview(e.target.checked)}
-                    className="mt-0.5 size-4 accent-emerald-500"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-100">
-                      Prévia visual da Etapa 1 ativa (Demonstração)
-                    </div>
-                    <p className="text-slate-400 mt-0.5 leading-relaxed">
-                      Mantém caminhadas, rondas, balões e Reunião agora ativos como demonstração visual enquanto o cérebro ainda não está conectado ao vivo. Desmarque para deixar a equipe sentada aguardando autorização.
-                    </p>
-                  </div>
-                </label>
+              <p className="rounded-xl border border-white/10 bg-[#101a2d] p-3 text-xs text-slate-300">
+                Quando o cérebro estiver conectado e um agente reportar trabalho com deslocamento
+                (ex.: visita a outro cargo ou mesa), estes limites controlam a fluidez visual na
+                cena 3D. Agentes sem sinal ou parados permanecem sempre em suas mesas.
+              </p>
 
-                <div className="border-t border-slate-800 pt-3">
-                  <label className="flex items-start gap-3 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={brainEnabled}
-                      onChange={(e) => setBrainEnabled(e.target.checked)}
-                      className="mt-0.5 size-4 accent-amber-500"
-                    />
-                    <div>
-                      <div className="font-semibold text-amber-300">
-                        Autorização explícita do Cérebro nesta conta (preparado para Etapa 2)
-                      </div>
-                      <p className="text-slate-400 mt-0.5 leading-relaxed">
-                        Desligado por padrão para toda conta nova. Na Etapa 1 altera apenas a simulação local e o selo exibido no telão; nenhuma ação real é disparada em portais.
-                      </p>
-                    </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Máx. agentes andando ({draft.movement.maxWalkers})
                   </label>
-
-                  {brainEnabled && (
-                    <div className="mt-3 grid gap-3 sm:grid-cols-2 pl-7">
-                      <label className="block space-y-1">
-                        <span className="text-slate-300 font-semibold">Autorizado por</span>
-                        <input
-                          type="text"
-                          value={authorizedBy}
-                          onChange={(e) => setAuthorizedBy(e.target.value)}
-                          placeholder="Ex.: Gabriel"
-                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
-                        />
-                      </label>
-                      <label className="block space-y-1">
-                        <span className="text-slate-300 font-semibold">Escopo autorizado</span>
-                        <input
-                          type="text"
-                          value={scope}
-                          onChange={(e) => setScope(e.target.value)}
-                          placeholder="Ex.: Captação e preparo sem envio automático"
-                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
-                        />
-                      </label>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-3">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Máx. andando ao mesmo tempo ({maxWalkers})
-                  </span>
                   <input
                     type="range"
                     min={1}
                     max={5}
                     step={1}
-                    value={maxWalkers}
-                    onChange={(e) => setMaxWalkers(Number(e.target.value))}
+                    value={draft.movement.maxWalkers}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        movement: { ...p.movement, maxWalkers: Number(e.target.value) },
+                      }))
+                    }
                     className="w-full accent-emerald-500"
                   />
-                </label>
+                </div>
 
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Ritmo de caminhada ({pace.toFixed(2)}x)
-                  </span>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Ritmo de caminhada ({draft.movement.pace.toFixed(2)}x)
+                  </label>
                   <input
                     type="range"
                     min={0.75}
                     max={1.3}
                     step={0.05}
-                    value={pace}
-                    onChange={(e) => setPace(Number(e.target.value))}
+                    value={draft.movement.pace}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        movement: { ...p.movement, pace: Number(e.target.value) },
+                      }))
+                    }
                     className="w-full accent-emerald-500"
                   />
-                </label>
+                </div>
 
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">
-                    Intervalo de rondas ({patrolIntervalSec}s)
-                  </span>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    Intervalo base ({draft.movement.patrolIntervalSec}s)
+                  </label>
                   <input
                     type="range"
                     min={45}
-                    max={300}
+                    max={600}
                     step={15}
-                    value={patrolIntervalSec}
-                    onChange={(e) => setPatrolIntervalSec(Number(e.target.value))}
+                    value={draft.movement.patrolIntervalSec}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        movement: { ...p.movement, patrolIntervalSec: Number(e.target.value) },
+                      }))
+                    }
                     className="w-full accent-emerald-500"
                   />
-                </label>
-              </div>
-            </div>
-          )}
-
-          {tab === "simulator" && (
-            <div className="space-y-4">
-              <p className="text-slate-400 leading-relaxed">
-                Teste como o escritório 3D e o painel de detalhes reagem a cada estado operacional que o Muse gravará na Etapa 2 (incluindo <strong className="text-slate-200">Bloqueado</strong>, <strong className="text-slate-200">Erro</strong>, <strong className="text-slate-200">Concluído</strong> e <strong className="text-slate-200">Sem sinal</strong>).
-              </p>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Cargo / Agente (17 oficiais)</span>
-                  <select
-                    value={simAgentId}
-                    onChange={(e) => setSimAgentId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  >
-                    {AGENTS_CATALOG.map((a) => (
-                      <option key={a.agentId} value={a.agentId}>
-                        {a.role} ({a.sector})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Status operacional</span>
-                  <select
-                    value={simStatus}
-                    onChange={(e) => setSimStatus(e.target.value as AgentStatusKind)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  >
-                    {ALL_STATUS_KINDS.map((st) => (
-                      <option key={st} value={st}>
-                        {AGENT_STATUS_LABELS[st]} ({st})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-3">
-                <label className="block space-y-1.5 sm:col-span-2">
-                  <span className="font-semibold text-slate-300">Tarefa atual</span>
-                  <input
-                    type="text"
-                    value={simTask}
-                    onChange={(e) => setSimTask(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Progresso (0–100%)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={simProgress}
-                    onChange={(e) => setSimProgress(e.target.value)}
-                    placeholder="Opcional"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Disputa vinculada (opcional)</span>
-                  <input
-                    type="text"
-                    value={simDispute}
-                    onChange={(e) => setSimDispute(e.target.value)}
-                    placeholder="Ex.: PE 042/2026 — Pref. Campinas"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Frase do balão</span>
-                  <input
-                    type="text"
-                    value={simMessage}
-                    onChange={(e) => setSimMessage(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Motivo de bloqueio / erro (opcional)</span>
-                  <input
-                    type="text"
-                    value={simBlockReason}
-                    onChange={(e) => setSimBlockReason(e.target.value)}
-                    placeholder="Ex.: Link PNCP divergente do edital"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-
-                <label className="block space-y-1.5">
-                  <span className="font-semibold text-slate-300">Último resultado (opcional)</span>
-                  <input
-                    type="text"
-                    value={simLastResult}
-                    onChange={(e) => setSimLastResult(e.target.value)}
-                    placeholder="Ex.: 14 candidatas triadas com motivo"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleApplyAgentSimulation(false)}
-                  className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-500 cursor-pointer"
-                >
-                  Aplicar status de teste ao agente
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleApplyAgentSimulation(true)}
-                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer"
-                >
-                  Simular sem sinal (&gt;10 min)
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClearAgentSimulation}
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 cursor-pointer"
-                >
-                  Limpar override deste agente
-                </button>
+                </div>
               </div>
             </div>
           )}
         </div>
 
-        {/* Rodapé */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-slate-950/60 px-6 py-3.5">
+        {/* Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 px-5 py-3">
           <button
             type="button"
-            onClick={() => {
-              onResetConfig();
-              setFeedback("Configurações desta conta restauradas para o padrão.");
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            disabled={saving || resetting}
+            onClick={() => void handleReset()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
           >
             <RotateCcw className="size-3.5" />
-            Restaurar padrões da conta
+            {resetting ? "Restaurando..." : "Restaurar padrão"}
           </button>
 
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 cursor-pointer"
+              className="rounded-lg border border-white/15 bg-white/5 px-3.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10"
             >
               Fechar
             </button>
-            {tab !== "simulator" && (
-              <button
-                type="button"
-                onClick={handleSaveGeneral}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 cursor-pointer"
-              >
-                <Save className="size-3.5" />
-                Salvar alterações
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={saving || resetting}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Save className="size-3.5" />
+              {saving ? "Salvando..." : "Salvar no Supabase"}
+            </button>
           </div>
         </div>
       </div>
     </div>
   );
-}
+};

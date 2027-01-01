@@ -1,139 +1,126 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BookOpen,
-  Settings2,
-  Maximize2,
-  Minimize2,
-  EyeOff,
-  Eye,
-  Users,
-  Pause,
-  Play,
-  RotateCw,
-  Tag,
-  MessageSquareText,
+  AlertTriangle,
+  Building2,
   ChevronDown,
   ChevronUp,
-  GripHorizontal,
-  Crosshair,
+  Clock,
+  Eye,
+  EyeOff,
+  ListTodo,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCw,
+  ScrollText,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Tag,
+  Users,
+  WifiOff,
 } from "lucide-react";
-import { CompanyData } from "../types";
 import {
-  AGENTS_CATALOG,
   AGENT_STATUS_COLORS,
   AGENT_STATUS_LABELS,
-  OFFICE_ROOMS,
+  AGENTS_CATALOG,
+  BRAIN_STATE_LABELS,
   OFFICE_ROOM_ORDER,
+  OFFICE_ROOMS,
   OfficeRoomId,
 } from "../office/types";
-import {
-  AgentStatusProvider,
-  useAgentStatus,
-} from "../office/officeConfigStore";
-import {
-  OfficeSceneEngine,
-  isWebGLAvailable,
-} from "../office/OfficeSceneEngine";
-import OfficeRulesModal from "./office/OfficeRulesModal";
-import OfficeSettingsModal from "./office/OfficeSettingsModal";
-import OfficeFallback2D from "./office/OfficeFallback2D";
+import { AgentStatusProvider, useAgentStatus } from "../office/officeConfigStore";
+import { isWebGLAvailable, OfficeSceneEngine } from "../office/OfficeSceneEngine";
+import { OfficeRulesModal } from "./office/OfficeRulesModal";
+import { OfficeSettingsModal } from "./office/OfficeSettingsModal";
+import { OfficeTasksDrawer } from "./office/OfficeTasksDrawer";
+import { OfficeFallback2D } from "./office/OfficeFallback2D";
 
 export interface AgentsOfficeTabProps {
   accountUserId: string;
-  companyData: CompanyData;
-  companyProfileReady?: boolean;
-  onSyncCompanyIdentity?: (patch: { razonSocial?: string; cnpj?: string }) => void;
+  onNavigateToCompanyDocs?: () => void;
 }
 
-interface LogEntry {
-  id: number;
-  time: string;
-  text: string;
+function formatHeartbeatTime(iso: string | null | undefined): string {
+  if (!iso) return "Sem sinal recente";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Sem sinal recente";
+  return d.toLocaleTimeString("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
-interface DragOffset {
-  x: number;
-  y: number;
+function formatEventTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
-function nowHHMM(): string {
-  const d = new Date();
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+interface InnerProps {
+  onNavigateToCompanyDocs?: () => void;
 }
 
-function clampOffset(next: DragOffset, maxX: number, maxY: number): DragOffset {
-  return {
-    x: Math.max(-maxX, Math.min(maxX, next.x)),
-    y: Math.max(-maxY, Math.min(maxY, next.y)),
-  };
-}
-
-function AgentsOfficeCanvasShell() {
+const AgentsOfficeInner: React.FC<InnerProps> = ({ onNavigateToCompanyDocs }) => {
   const {
+    accountUserId,
+    loading,
+    hasLoadedOnce,
+    networkError,
+    realtimeStatus,
+    brainState,
+    brainAuthorized,
+    brainAuthRow,
     config,
     statuses,
-    statusByAgentId,
-    badgeLabel,
-    updateConfig,
-    applyExternalContext,
-    resetAccountConfig,
+    statusByKey,
+    tasks,
+    events,
+    refreshNow,
+    createTask,
+    cancelTask,
+    saveOfficeConfig,
+    resetOfficeConfig,
   } = useAgentStatus();
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const canvasMountRef = useRef<HTMLDivElement | null>(null);
-  const labelsMountRef = useRef<HTMLDivElement | null>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const labelsHostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<OfficeSceneEngine | null>(null);
 
-  const [webglError, setWebglError] = useState<string | null>(() =>
-    isWebGLAvailable()
-      ? null
-      : "Seu navegador ou dispositivo não oferece suporte ativo a WebGL para renderizar o escritório em 3D."
-  );
+  const [webglSupported] = useState<boolean>(() => isWebGLAvailable());
+  const [contextLost, setContextLost] = useState(false);
 
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const [activeRoom, setActiveRoom] = useState<OfficeRoomId>("all");
-  const [meetingActive, setMeetingActive] = useState(false);
+  const [currentRoom, setCurrentRoom] = useState<OfficeRoomId>("all");
   const [paused, setPaused] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [showNames, setShowNames] = useState(true);
   const [showBubbles, setShowBubbles] = useState(true);
   const [uiHidden, setUiHidden] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [rulesOpen, setRulesOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Minimização individual dos painéis (em mobile <= 900px, detalhes começa minimizado)
-  const [brandMin, setBrandMin] = useState(false);
-  const [detailsMin, setDetailsMin] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth <= 900 : false
+  // Responsividade: detecta tela estreita para impedir sobreposição de painéis
+  const [isNarrow, setIsNarrow] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 960 : false
   );
-  const [logMin, setLogMin] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth <= 900 : false
+  const [brandMin, setBrandMin] = useState(false);
+  const [detailsMin, setDetailsMin] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 960 : false
   );
   const [roomsMin, setRoomsMin] = useState(false);
 
-  // Reposicionamento (drag) seguro dos painéis sem sair da tela
-  const [brandOffset, setBrandOffset] = useState<DragOffset>({ x: 0, y: 0 });
-  const [detailsOffset, setDetailsOffset] = useState<DragOffset>({ x: 0, y: 0 });
-
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const logIdRef = useRef(1);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [meetingActive, setMeetingActive] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
-
-  // Anti-flicker: linha de status do painel segura no mínimo 4s salvo troca de funcionário/conta
-  const [stableStatusLine, setStableStatusLine] = useState<string>("");
-  const lastStatusCommitRef = useRef<{ idx: number; account: string; at: number; text: string }>({
-    idx: -1,
-    account: "",
-    at: 0,
-    text: "",
-  });
-
-  const pushLog = useCallback((text: string) => {
-    const id = logIdRef.current++;
-    setLogs((prev) => [{ id, time: nowHHMM(), text }, ...prev].slice(0, 14));
-  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -143,775 +130,833 @@ function AgentsOfficeCanvasShell() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 3400);
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Monitora largura do container para adaptar painéis em telas estreitas/móveis
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? window.innerWidth;
+      const narrow = w <= 960;
+      setIsNarrow(narrow);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Sincroniza estado de fullscreen real
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
 
   const toggleFullscreen = useCallback(() => {
     const el = rootRef.current;
     if (!el) return;
     if (!document.fullscreenElement) {
-      if (el.requestFullscreen) {
-        el.requestFullscreen().catch(() => {
-          showToast("Tela cheia não permitida neste ambiente.");
-        });
-      } else {
-        showToast("Tela cheia indisponível neste navegador.");
-      }
-    } else if (document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
+      el.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
     }
-  }, [showToast]);
-
-  useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
-  // Escuta postMessage do host apenas para atualizar contexto da mesma conta (anti-alternação no provider)
-  useEffect(() => {
-    const onMsg = (ev: MessageEvent) => {
-      if (ev.origin !== window.location.origin) return;
-      if (ev.data && ev.data.type === "HORASIS_OFFICE_CONTEXT" && ev.data.payload) {
-        applyExternalContext(ev.data.payload);
-      }
-    };
-    window.addEventListener("message", onMsg);
-    return () => window.removeEventListener("message", onMsg);
-  }, [applyExternalContext]);
+  const toggleUiHidden = useCallback(() => {
+    setUiHidden((prev) => {
+      const next = !prev;
+      engineRef.current?.setUiHidden(next);
+      return next;
+    });
+  }, []);
 
-  // Montagem única da cena 3D por conta autenticada (desmonta e limpa 100% ao sair)
+  // Refs com estado inicial para montar o motor Three.js uma vez por conta
+  const initialConfigRef = useRef(config);
+  const initialStatusesRef = useRef(statuses);
+  const initialBrainStateRef = useRef(brainState);
+  initialConfigRef.current = config;
+  initialStatusesRef.current = statuses;
+  initialBrainStateRef.current = brainState;
+
+  // Monta e desmonta o motor 3D de forma limpa ao trocar de conta
   useEffect(() => {
-    if (webglError) return;
-    const container = canvasMountRef.current;
-    const labels = labelsMountRef.current;
+    if (!webglSupported) return;
+    const container = canvasHostRef.current;
+    const labels = labelsHostRef.current;
     if (!container || !labels) return;
 
-    let engine: OfficeSceneEngine | null = null;
-    try {
-      engine = new OfficeSceneEngine({
-        container,
-        labelsContainer: labels,
-        config,
-        statuses,
-        callbacks: {
-          onSelectAgent: (idx) => {
-            setSelectedIdx(idx);
-            const liveText = engine?.getSelectedAgentStatusText() || "";
-            lastStatusCommitRef.current = {
-              idx,
-              account: config.accountUserId,
-              at: performance.now(),
-              text: liveText,
-            };
-            setStableStatusLine(liveText);
-          },
-          onLog: pushLog,
-          onToast: showToast,
-          onMeetingChanged: setMeetingActive,
-          onToggleUiShortcut: () => setUiHidden((prev) => !prev),
-          onToggleFullscreenShortcut: toggleFullscreen,
-          onRoomChange: setActiveRoom,
-          onContextLost: (lost) => {
-            if (lost) {
-              setWebglError("O contexto gráfico WebGL foi interrompido pelo navegador.");
-            }
-          },
-          onSelectedAgentStatusTick: (idx, statusText) => {
-            const now = performance.now();
-            const last = lastStatusCommitRef.current;
-            const changedAgent = last.idx !== idx || last.account !== config.accountUserId;
-            if (changedAgent || (statusText !== last.text && now - last.at >= 4000)) {
-              lastStatusCommitRef.current = {
-                idx,
-                account: config.accountUserId,
-                at: now,
-                text: statusText,
-              };
-              setStableStatusLine(statusText);
-            }
-          },
+    const engine = new OfficeSceneEngine({
+      container,
+      labelsContainer: labels,
+      config: initialConfigRef.current,
+      statuses: initialStatusesRef.current,
+      brainState: initialBrainStateRef.current,
+      callbacks: {
+        onSelectAgent: (idx) => {
+          setSelectedIdx(idx);
+          if (window.innerWidth > 960) {
+            setDetailsMin(false);
+          }
         },
-      });
-      engineRef.current = engine;
-      const initialLine = engine.getSelectedAgentStatusText();
-      lastStatusCommitRef.current = {
-        idx: 0,
-        account: config.accountUserId,
-        at: performance.now(),
-        text: initialLine,
-      };
-      setStableStatusLine(initialLine);
-      pushLog(
-        `Escritório carregado para ${config.legalName}. ${badgeLabel}.`
-      );
-    } catch {
-      setWebglError(
-        "Não foi possível inicializar a renderização 3D WebGL neste dispositivo."
-      );
-    }
+        onToast: (msg) => showToast(msg),
+        onMeetingChanged: (active) => setMeetingActive(active),
+        onRoomChange: (room) => setCurrentRoom(room),
+        onContextLost: (lost) => setContextLost(lost),
+        onToggleUiShortcut: () => toggleUiHidden(),
+        onToggleFullscreenShortcut: () => toggleFullscreen(),
+      },
+    });
+    engineRef.current = engine;
 
     return () => {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = null;
-      }
-      engine?.dispose();
+      engine.dispose();
       engineRef.current = null;
     };
-    // Instância única vinculada à conta autenticada; atualizações de config/statuses vão via syncConfigAndStatuses
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.accountUserId, webglError]);
+  }, [accountUserId, webglSupported, showToast, toggleFullscreen, toggleUiHidden]);
 
-  // Sincroniza atualizações de configuração e status dos agentes sem recriar cena 3D
+  // Propaga atualizações reais do Supabase/Realtime para o motor 3D sem recriar cena
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.syncConfigAndStatuses(config, statuses);
-    const live = engine.getSelectedAgentStatusText();
-    lastStatusCommitRef.current = {
-      idx: selectedIdx,
-      account: config.accountUserId,
-      at: performance.now(),
-      text: live,
-    };
-    setStableStatusLine(live);
-  }, [config, statuses, selectedIdx]);
+    engineRef.current?.syncFromSupabase(config, statuses, brainState);
+  }, [config, statuses, brainState]);
 
-  // Sincroniza controles visuais com a engine
-  useEffect(() => {
-    engineRef.current?.setPaused(paused);
-  }, [paused]);
-  useEffect(() => {
-    engineRef.current?.setAutoRotate(autoRotate);
-  }, [autoRotate]);
-  useEffect(() => {
-    engineRef.current?.setShowNames(showNames);
-  }, [showNames]);
-  useEffect(() => {
-    engineRef.current?.setShowBubbles(showBubbles);
-  }, [showBubbles]);
-  useEffect(() => {
-    engineRef.current?.setUiHidden(uiHidden);
-  }, [uiHidden]);
+  // Contadores exatos calculados diretamente sobre os 17 agentes exibidos
+  const counters = useMemo(() => {
+    const totalAgents = AGENTS_CATALOG.length;
+    let workingNow = 0;
+    let queuedCount = 0;
+    let alertCount = 0;
+    for (const st of statuses) {
+      if (st.status === "working") workingNow++;
+      else if (st.status === "queued") queuedCount++;
+      else if (st.status === "blocked" || st.status === "failed") alertCount++;
+    }
+    return { totalAgents, workingNow, queuedCount, alertCount };
+  }, [statuses]);
 
-  // Arrastar painéis mantendo sempre dentro do contêiner
-  const startPanelDrag = useCallback(
-    (
-      e: React.PointerEvent,
-      current: DragOffset,
-      setter: React.Dispatch<React.SetStateAction<DragOffset>>
-    ) => {
-      if (window.innerWidth <= 900) return;
-      e.preventDefault();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const origin = { ...current };
-      const maxX = Math.max(120, Math.floor((rootRef.current?.clientWidth || 1000) * 0.45));
-      const maxY = Math.max(100, Math.floor((rootRef.current?.clientHeight || 700) * 0.45));
-
-      const onMove = (mv: PointerEvent) => {
-        setter(
-          clampOffset(
-            { x: origin.x + (mv.clientX - startX), y: origin.y + (mv.clientY - startY) },
-            maxX,
-            maxY
-          )
-        );
-      };
-      const onUp = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    []
+  const activeTasksCount = useMemo(
+    () => tasks.filter((t) => t.status === "queued" || t.status === "running").length,
+    [tasks]
   );
 
   const selectedDef = AGENTS_CATALOG[selectedIdx] || AGENTS_CATALOG[0];
-  const selectedRuntime = statusByAgentId[selectedDef.agentId];
-  const selectedStatusKind = selectedRuntime?.status || "idle";
-  const selectedStatusPalette = AGENT_STATUS_COLORS[selectedStatusKind];
-  const selectedSector =
-    config.agentSectors[selectedDef.role] ||
-    config.agentSectors[selectedDef.legacyRoleKey] ||
-    selectedDef.sector;
+  const selectedStatus = statusByKey[selectedDef.agentKey];
+  const selectedAgentEvents = useMemo(
+    () => events.filter((e) => e.agent_key === selectedDef.agentKey).slice(0, 6),
+    [events, selectedDef.agentKey]
+  );
 
-  const activeCountSummary = useMemo(() => {
-    const counts = { working: 0, waiting: 0, alert: 0, offline: 0 };
-    for (const s of statuses) {
-      if (s.status === "working" || s.status === "done") counts.working++;
-      else if (s.status === "waiting" || s.status === "idle") counts.waiting++;
-      else if (s.status === "blocked" || s.status === "error") counts.alert++;
-      else if (s.status === "offline") counts.offline++;
+  const handleSelectAgent = (idx: number, focusCamera = false) => {
+    setSelectedIdx(idx);
+    engineRef.current?.selectAgent(idx, focusCamera);
+  };
+
+  const handleFlyToRoom = (roomId: OfficeRoomId) => {
+    setCurrentRoom(roomId);
+    engineRef.current?.flyToRoom(roomId);
+  };
+
+  const handleCallMeeting = () => {
+    if (brainState !== "connected") {
+      showToast(
+        brainState === "disabled"
+          ? "Reunião bloqueada: cérebro desligado nesta conta."
+          : "Reunião bloqueada: sem sinal recente do cérebro."
+      );
+      return;
     }
-    return counts;
-  }, [statuses]);
+    const ok = engineRef.current?.callMeeting();
+    if (!ok) {
+      showToast("Não foi possível iniciar reunião agora.");
+    }
+  };
 
-  if (webglError) {
+  const handleTogglePause = () => {
+    setPaused((prev) => {
+      const next = !prev;
+      engineRef.current?.setPaused(next);
+      return next;
+    });
+  };
+
+  const handleToggleAutoRotate = () => {
+    setAutoRotate((prev) => {
+      const next = !prev;
+      engineRef.current?.setAutoRotate(next);
+      return next;
+    });
+  };
+
+  const handleToggleNames = () => {
+    setShowNames((prev) => {
+      const next = !prev;
+      engineRef.current?.setShowNames(next);
+      return next;
+    });
+  };
+
+  const handleToggleBubbles = () => {
+    setShowBubbles((prev) => {
+      const next = !prev;
+      engineRef.current?.setShowBubbles(next);
+      return next;
+    });
+  };
+
+  // Cor e estilo do selo do cérebro
+  const brainBadgeStyle =
+    brainState === "connected"
+      ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-200"
+      : brainState === "no_signal"
+      ? "border-amber-400/45 bg-amber-500/15 text-amber-200"
+      : "border-slate-400/35 bg-slate-700/40 text-slate-200";
+
+  // Fallback 2D caso WebGL indisponível ou perdido
+  if (!webglSupported || contextLost) {
     return (
-      <>
+      <div
+        ref={rootRef}
+        className="relative h-[calc(100dvh-120px)] min-h-[560px] w-full overflow-hidden rounded-2xl border border-white/10 bg-[#0b1322]"
+      >
         <OfficeFallback2D
-          reason={webglError}
+          reason={
+            contextLost
+              ? "O contexto WebGL foi interrompido pelo navegador. Exibindo o painel operacional 2D em tempo real."
+              : "WebGL indisponível neste navegador. Exibindo o painel operacional 2D em tempo real."
+          }
           config={config}
-          statuses={statuses}
-          badgeLabel={badgeLabel}
+          brainState={brainState}
+          statusByKey={statusByKey}
+          events={events}
           selectedIdx={selectedIdx}
-          onSelectAgent={setSelectedIdx}
+          activeTasksCount={activeTasksCount}
+          networkError={networkError}
+          onSelectAgent={(idx) => setSelectedIdx(idx)}
+          onOpenTasks={() => setTasksOpen(true)}
           onOpenRules={() => setRulesOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
+          onRetryNetwork={() => void refreshNow()}
+          onNavigateToCompanyDocs={onNavigateToCompanyDocs}
+        />
+
+        <OfficeTasksDrawer
+          open={tasksOpen}
+          onClose={() => setTasksOpen(false)}
+          brainState={brainState}
+          brainAuthorized={brainAuthorized}
+          tasks={tasks}
+          loading={loading}
+          onRefresh={refreshNow}
+          onCreateTask={createTask}
+          onCancelTask={cancelTask}
         />
         <OfficeRulesModal
           open={rulesOpen}
           onClose={() => setRulesOpen(false)}
           config={config}
-          badgeLabel={badgeLabel}
-          onOpenSettings={() => setSettingsOpen(true)}
+          brainState={brainState}
+          brainAuthRow={brainAuthRow}
+          onNavigateToCompanyDocs={onNavigateToCompanyDocs}
         />
         <OfficeSettingsModal
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
           config={config}
-          statuses={statuses}
-          onSaveConfig={updateConfig}
-          onResetConfig={resetAccountConfig}
+          onSave={saveOfficeConfig}
+          onReset={resetOfficeConfig}
+          onNavigateToCompanyDocs={onNavigateToCompanyDocs}
         />
-      </>
+      </div>
     );
   }
+
+  const selStatusColor =
+    AGENT_STATUS_COLORS[selectedStatus?.status || "offline"] || AGENT_STATUS_COLORS.offline;
 
   return (
     <div
       ref={rootRef}
-      className="relative h-full w-full overflow-hidden bg-[#0b1220] text-slate-100 select-none"
+      className="relative h-[calc(100dvh-116px)] min-h-[580px] w-full overflow-hidden rounded-2xl border border-white/10 bg-[#0b1322] select-none"
     >
-      {/* Palco 3D nativo */}
+      {/* Palco 3D Three.js */}
+      <div ref={canvasHostRef} className="absolute inset-0 h-full w-full" />
       <div
-        ref={canvasMountRef}
-        className="absolute inset-0 h-full w-full"
-        aria-label="Escritório 3D dos Agentes de Licitações"
+        ref={labelsHostRef}
+        className="pointer-events-none absolute inset-0 overflow-hidden z-10"
       />
 
-      {/* Camada de placas 2D e balões de fala projetados */}
-      <div
-        ref={labelsMountRef}
-        className="pointer-events-none absolute inset-0 overflow-hidden"
-      />
-
-      {/* Botão flutuante sempre visível quando a interface estiver oculta */}
+      {/* Botão flutuante quando a interface está oculta */}
       {uiHidden && (
-        <div className="absolute right-4 top-4 z-30">
+        <div className="absolute right-3 top-3 z-30">
           <button
             type="button"
-            onClick={() => setUiHidden(false)}
-            className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/50 bg-slate-900 px-3.5 py-2 text-xs font-bold text-white shadow-xl hover:bg-slate-800 cursor-pointer"
+            onClick={toggleUiHidden}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-[#0b1322]/95 px-3 py-1.5 text-xs font-semibold text-white shadow-lg hover:bg-[#132038]"
           >
-            <Eye className="size-4 text-emerald-400" />
+            <Eye className="size-3.5" />
             Mostrar interface (H)
           </button>
         </div>
       )}
 
-      {/* HUD principal */}
+      {/* HUD Superior — flex estruturado sem colisões em telas estreitas */}
       {!uiHidden && (
-        <>
-          {/* Topo esquerdo: Identidade da conta conectada (sem seletor de empresa) */}
-          <div
-            className="absolute left-3 top-3 z-20 w-[min(370px,calc(100vw-24px))] rounded-2xl border border-slate-700/80 bg-[#0d1628]/95 shadow-2xl"
-            style={{ transform: `translate(${brandOffset.x}px, ${brandOffset.y}px)` }}
-          >
-            <div
-              onPointerDown={(e) => startPanelDrag(e, brandOffset, setBrandOffset)}
-              className="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-grab active:cursor-grabbing border-b border-slate-800/80"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <GripHorizontal className="size-3.5 text-slate-500 shrink-0 hidden md:block" />
-                {config.logoUrl ? (
-                  <img
-                    src={config.logoUrl}
-                    alt={config.legalName}
-                    className="size-6 rounded object-contain bg-white/90 p-0.5 shrink-0"
-                  />
-                ) : (
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
+          {/* Cartão da Conta / Empresa + Estado do Cérebro + Contadores exatos */}
+          <div className="pointer-events-auto w-full max-w-full rounded-xl border border-white/15 bg-[#0b1322]/95 px-3.5 py-2.5 text-slate-100 shadow-xl lg:max-w-[460px]">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
                   <span
-                    className="inline-block size-3 rounded-full shrink-0"
+                    className="h-2.5 w-2.5 shrink-0 rounded-sm"
                     style={{ backgroundColor: config.accent }}
+                    aria-hidden="true"
                   />
-                )}
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-extrabold text-white" title={config.legalName}>
-                    {config.legalName}
-                  </div>
-                  <div className="truncate text-[10px] text-slate-400">
-                    {config.cnpj ? `CNPJ ${config.cnpj}` : "Escritório individual da conta"}
-                  </div>
+                  <h1 className="truncate text-xs sm:text-sm font-bold text-white">
+                    {config.hasRegisteredLegalName
+                      ? config.legalName
+                      : "Escritório dos Agentes"}
+                  </h1>
                 </div>
+                {!brandMin && (
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-300">
+                    {config.hasRegisteredCnpj ? (
+                      <span className="font-mono text-[10px] text-slate-400">
+                        CNPJ {config.cnpj}
+                      </span>
+                    ) : null}
+                    <span>
+                      <strong className="text-white">{counters.totalAgents} agentes</strong> ·{" "}
+                      <strong className="text-emerald-300">
+                        {counters.workingNow} trabalhando agora
+                      </strong>
+                      {counters.queuedCount > 0 ? ` · ${counters.queuedCount} na fila` : ""}
+                      {counters.alertCount > 0 ? (
+                        <span className="text-red-300"> · {counters.alertCount} em alerta</span>
+                      ) : null}
+                    </span>
+                  </div>
+                )}
               </div>
+
               <button
                 type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setBrandMin((m) => !m);
-                }}
-                className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
-                aria-label={brandMin ? "Expandir cabeçalho" : "Minimizar cabeçalho"}
+                onClick={() => setBrandMin((v) => !v)}
+                title={brandMin ? "Expandir cabeçalho" : "Minimizar cabeçalho"}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
               >
                 {brandMin ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}
               </button>
             </div>
 
             {!brandMin && (
-              <div className="px-3.5 py-2.5 space-y-2 text-[11px]">
+              <div className="mt-2 space-y-1.5">
+                {/* Selo real de estado do cérebro */}
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
-                    {badgeLabel}
-                  </span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
-                      config.brainAuthorization.enabled
-                        ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
-                        : "border-slate-700 bg-slate-800 text-slate-300"
-                    }`}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${brainBadgeStyle}`}
                   >
-                    {config.brainAuthorization.enabled
-                      ? "Cérebro autorizado (simulação)"
-                      : "Cérebro desligado"}
+                    {brainState === "connected" ? (
+                      <ShieldCheck className="size-3.5 shrink-0" />
+                    ) : brainState === "no_signal" ? (
+                      <WifiOff className="size-3.5 shrink-0" />
+                    ) : (
+                      <ShieldAlert className="size-3.5 shrink-0" />
+                    )}
+                    {BRAIN_STATE_LABELS[brainState]}
                   </span>
+
+                  {loading && !hasLoadedOnce && (
+                    <span className="text-[10px] text-slate-400">Sincronizando conta...</span>
+                  )}
+
+                  {realtimeStatus === "error" && (
+                    <button
+                      type="button"
+                      onClick={() => void refreshNow()}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <RefreshCw className="size-3" />
+                      Reconectar
+                    </button>
+                  )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 text-[10.5px] text-slate-300">
-                  <span>17 agentes · 6 salas</span>
-                  <span className="text-emerald-300">{activeCountSummary.working} ativos</span>
-                  {activeCountSummary.alert > 0 && (
-                    <span className="text-rose-300 font-semibold">
-                      {activeCountSummary.alert} alerta{activeCountSummary.alert > 1 ? "s" : ""}
+                {/* Orientação quando dados_empresa ainda não tem razão social ou CNPJ */}
+                {hasLoadedOnce && (!config.hasRegisteredLegalName || !config.hasRegisteredCnpj) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-100">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Building2 className="size-3.5 shrink-0 text-amber-300" />
+                      Cadastre Razão Social e CNPJ em Certidões &amp; Habilitação.
                     </span>
-                  )}
-                  {activeCountSummary.offline > 0 && (
-                    <span className="text-slate-400">{activeCountSummary.offline} sem sinal</span>
-                  )}
-                </div>
+                    {onNavigateToCompanyDocs && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToCompanyDocs}
+                        className="font-bold text-amber-200 underline hover:text-white"
+                      >
+                        Cadastrar
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Banner de erro de rede sem apagar a cena */}
+                {networkError && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/40 bg-red-500/15 px-2.5 py-1.5 text-[11px] text-red-100">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <AlertTriangle className="size-3.5 shrink-0 text-red-300" />
+                      <span className="truncate">{networkError}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshNow()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-red-300/40 bg-red-500/20 px-2 py-0.5 text-[10px] font-bold hover:bg-red-500/30"
+                    >
+                      <RefreshCw className="size-3" />
+                      Tentar novamente
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Topo direito: Botões de ação (sem Baixar HTML e sem seletor de empresa) */}
-          <div className="absolute right-3 top-3 z-20 flex flex-wrap justify-end gap-1.5 max-w-[calc(100vw-24px)] md:max-w-[52%]">
+          {/* Barra superior de ações */}
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-xl border border-white/15 bg-[#0b1322]/95 p-1.5 shadow-xl">
             <button
               type="button"
-              onClick={() => engineRef.current?.callMeeting()}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold shadow-lg transition-colors cursor-pointer ${
-                meetingActive
-                  ? "border-amber-400 bg-amber-500 text-slate-950"
-                  : "border-emerald-500/60 bg-emerald-600 text-white hover:bg-emerald-500"
+              onClick={() => setTasksOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25"
+            >
+              <ListTodo className="size-3.5" />
+              <span>Fila de tarefas</span>
+              {activeTasksCount > 0 && (
+                <span className="rounded bg-emerald-400/25 px-1.5 py-0.2 text-[10px] font-bold text-emerald-100">
+                  {activeTasksCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCallMeeting}
+              disabled={brainState !== "connected"}
+              title={
+                brainState === "connected"
+                  ? "Chamar representantes para a mesa de reunião"
+                  : "Disponível somente quando o cérebro estiver conectado"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                brainState === "connected"
+                  ? meetingActive
+                    ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
+                    : "border-white/15 bg-white/5 text-slate-100 hover:bg-white/10"
+                  : "cursor-not-allowed border-white/10 bg-white/[0.03] text-slate-500"
               }`}
             >
               <Users className="size-3.5" />
-              {meetingActive ? "Em reunião" : "Reunião agora"}
+              <span>{meetingActive ? "Em reunião" : "Reunião agora"}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setRulesOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0d1628]/95 px-3 py-2 text-xs font-semibold text-slate-100 shadow-lg hover:bg-slate-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10"
             >
-              <BookOpen className="size-3.5 text-sky-400" />
-              <span className="hidden sm:inline">Mural de regras</span>
-              <span className="sm:hidden">Regras</span>
+              <ScrollText className="size-3.5" />
+              <span className="hidden sm:inline">Mural</span>
             </button>
 
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0d1628]/95 px-3 py-2 text-xs font-semibold text-slate-100 shadow-lg hover:bg-slate-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10"
             >
-              <Settings2 className="size-3.5 text-amber-400" />
+              <Settings className="size-3.5" />
               <span className="hidden sm:inline">Configurações</span>
             </button>
 
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0d1628]/95 px-2.5 py-2 text-xs font-semibold text-slate-100 shadow-lg hover:bg-slate-800 cursor-pointer"
               title="Tela cheia (F)"
-              aria-label="Alternar tela cheia"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
             >
               {isFullscreen ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
             </button>
 
             <button
               type="button"
-              onClick={() => setUiHidden(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0d1628]/95 px-2.5 py-2 text-xs font-semibold text-slate-100 shadow-lg hover:bg-slate-800 cursor-pointer"
+              onClick={toggleUiHidden}
               title="Ocultar interface (H)"
-              aria-label="Ocultar interface"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
             >
               <EyeOff className="size-3.5" />
             </button>
           </div>
+        </div>
+      )}
 
-          {/* Direita: Painel de Detalhes do Funcionário */}
-          <div
-            className="absolute right-3 top-16 z-20 w-[min(340px,calc(100vw-24px))] rounded-2xl border border-slate-700/80 bg-[#0d1628]/95 shadow-2xl"
-            style={{ transform: `translate(${detailsOffset.x}px, ${detailsOffset.y}px)` }}
-          >
-            <div
-              onPointerDown={(e) => startPanelDrag(e, detailsOffset, setDetailsOffset)}
-              className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800/80 cursor-grab active:cursor-grabbing"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <GripHorizontal className="size-3.5 text-slate-500 shrink-0 hidden md:block" />
-                <span className="truncate text-xs font-bold text-slate-100">
-                  {detailsMin ? selectedDef.shortLabel : "Detalhes do Agente"}
-                </span>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    engineRef.current?.selectAgent(selectedIdx, true);
-                  }}
-                  className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300 cursor-pointer"
-                  title="Focar câmera neste agente"
-                  aria-label="Focar câmera neste agente"
-                >
-                  <Crosshair className="size-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setDetailsMin((m) => !m);
-                  }}
-                  className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
-                  aria-label={detailsMin ? "Expandir detalhes" : "Minimizar detalhes"}
-                >
-                  {detailsMin ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}
-                </button>
-              </div>
+      {/* Painel Detalhes do Funcionário — posicionamento responsivo anti-sobreposição */}
+      {!uiHidden && (
+        <aside
+          aria-label="Detalhes do agente selecionado"
+          className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden rounded-xl border border-white/15 bg-[#0b1322]/95 text-slate-100 shadow-2xl ${
+            isNarrow
+              ? detailsMin
+                ? "right-3 bottom-16 w-auto max-w-[calc(100%-24px)]"
+                : "inset-x-3 bottom-16 max-h-[42%]"
+              : detailsMin
+              ? "right-3 top-[74px] w-[260px]"
+              : "right-3 top-[74px] w-[336px] max-h-[calc(100%-156px)]"
+          }`}
+        >
+          {/* Cabeçalho do painel do funcionário */}
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+            <div className="min-w-0 flex items-center gap-2">
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: selStatusColor.css }}
+              />
+              <span className="truncate text-xs font-bold text-white">
+                {detailsMin
+                  ? selectedStatus?.agent_name || selectedDef.shortLabel
+                  : "Detalhes do agente"}
+              </span>
             </div>
+            <button
+              type="button"
+              onClick={() => setDetailsMin((v) => !v)}
+              title={detailsMin ? "Expandir detalhes do agente" : "Minimizar detalhes do agente"}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
+            >
+              {detailsMin ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            </button>
+          </div>
 
-            {!detailsMin && (
-              <div className="max-h-[calc(100dvh-230px)] overflow-y-auto p-3.5 space-y-3 text-xs">
-                {/* Seletor dos 17 funcionários */}
-                <div>
-                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Selecionar funcionário (17 cargos)
-                  </label>
-                  <select
-                    value={selectedIdx}
-                    onChange={(e) => {
-                      const idx = Number(e.target.value);
-                      engineRef.current?.selectAgent(idx, true);
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-100 focus:border-emerald-500 focus:outline-none"
-                  >
-                    {AGENTS_CATALOG.map((a) => (
-                      <option key={a.agentId} value={a.idx}>
-                        {a.role} — {a.sector}
+          {!detailsMin && (
+            <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2.5 text-xs">
+              {/* Seletor dos 17 agentes */}
+              <div>
+                <select
+                  aria-label="Selecionar cargo do escritório"
+                  value={selectedIdx}
+                  onChange={(e) => handleSelectAgent(Number(e.target.value), true)}
+                  className="w-full rounded-lg border border-white/15 bg-[#080f1d] px-2.5 py-1.5 text-xs font-semibold text-white focus:border-emerald-400/60 focus:outline-none"
+                >
+                  {AGENTS_CATALOG.map((ag) => {
+                    const st = statusByKey[ag.agentKey]?.status || "offline";
+                    return (
+                      <option key={ag.agentKey} value={ag.idx}>
+                        {ag.role} — {AGENT_STATUS_LABELS[st]}
                       </option>
-                    ))}
-                  </select>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {/* Nome, cargo, setor, status e último sinal */}
+              <div className="space-y-1">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-white leading-tight">
+                      {selectedStatus?.agent_name || selectedDef.role}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {selectedStatus?.role_name || selectedDef.role} · {selectedDef.sector}
+                    </div>
+                  </div>
+                  <span
+                    className="shrink-0 rounded-md px-2 py-0.5 text-[10px] font-bold"
+                    style={{
+                      color: selStatusColor.css,
+                      backgroundColor: selStatusColor.bg,
+                      border: `1px solid ${selStatusColor.border}`,
+                    }}
+                  >
+                    {AGENT_STATUS_LABELS[selectedStatus?.status || "offline"]}
+                  </span>
                 </div>
 
-                {/* Cargo, setor e status explícito */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                      {selectedSector}
-                    </span>
-                    <span
-                      className="rounded-md px-2 py-0.5 text-[10px] font-bold"
-                      style={{
-                        color: selectedStatusPalette.css,
-                        backgroundColor: selectedStatusPalette.bg,
-                        border: `1px solid ${selectedStatusPalette.border}`,
-                      }}
-                    >
-                      {AGENT_STATUS_LABELS[selectedStatusKind]}
-                    </span>
-                  </div>
-                  <div className="text-sm font-extrabold text-white leading-snug break-words">
-                    {selectedDef.role}
-                  </div>
-                  <div className="text-[11px] text-slate-300 leading-relaxed break-words">
-                    {stableStatusLine || AGENT_STATUS_LABELS[selectedStatusKind]}
-                  </div>
+                <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                  <Clock className="size-3 shrink-0" />
+                  <span>Último sinal: {formatHeartbeatTime(selectedStatus?.last_seen_at)}</span>
                 </div>
+              </div>
 
-                {/* Disputa e progresso (quando informados) */}
-                {(selectedRuntime?.dispute_label || typeof selectedRuntime?.progress === "number") && (
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                    {selectedRuntime.dispute_label && (
-                      <div className="text-[11px] text-amber-200 font-semibold break-words">
-                        Disputa: {selectedRuntime.dispute_label}
+              {/* Tarefa atual e progresso real */}
+              <div className="rounded-lg border border-white/10 bg-[#101a2d] p-2.5 space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Atividade atual
+                </div>
+                {brainState === "disabled" ? (
+                  <p className="text-[11px] text-slate-300">
+                    Cérebro desligado nesta conta — aguardando autorização para operar.
+                  </p>
+                ) : selectedStatus?.status === "offline" ? (
+                  <p className="text-[11px] text-slate-400">
+                    Sem sinal recente deste agente nos últimos 2 minutos.
+                  </p>
+                ) : (
+                  <>
+                    {selectedStatus?.task_title && (
+                      <div className="font-semibold text-white break-words">
+                        {selectedStatus.task_title}
                       </div>
                     )}
-                    {typeof selectedRuntime.progress === "number" && (
-                      <div>
-                        <div className="flex justify-between text-[10px] text-slate-400 mb-1">
+                    {selectedStatus?.message ? (
+                      <p className="text-[11px] leading-relaxed text-slate-200 break-words">
+                        {selectedStatus.message}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">
+                        Nenhuma mensagem de execução registrada no momento.
+                      </p>
+                    )}
+
+                    {selectedStatus?.progress !== null && selectedStatus?.progress !== undefined && (
+                      <div className="space-y-1 pt-0.5">
+                        <div className="flex justify-between text-[10px] text-slate-300">
                           <span>Progresso</span>
-                          <span className="font-bold text-slate-200">{selectedRuntime.progress}%</span>
+                          <span className="font-mono font-bold">{selectedStatus.progress}%</span>
                         </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                           <div
-                            className="h-full rounded-full transition-all"
-                            style={{
-                              width: `${selectedRuntime.progress}%`,
-                              backgroundColor: selectedStatusPalette.css,
-                            }}
+                            className="h-full rounded-full bg-emerald-400 transition-all"
+                            style={{ width: `${selectedStatus.progress}%` }}
                           />
                         </div>
                       </div>
                     )}
-                  </div>
-                )}
-
-                {/* Alerta de bloqueio/erro ou último resultado */}
-                {selectedRuntime?.block_reason &&
-                  (selectedStatusKind === "blocked" || selectedStatusKind === "error") && (
-                    <div className="rounded-lg border border-rose-500/45 bg-rose-500/15 p-2.5 text-[11px] text-rose-200 break-words">
-                      <strong className="block text-[10px] uppercase tracking-wider text-rose-300 mb-0.5">
-                        Motivo do bloqueio / erro
-                      </strong>
-                      {selectedRuntime.block_reason}
-                    </div>
-                  )}
-
-                {selectedRuntime?.last_result && (
-                  <div className="rounded-lg border border-sky-500/35 bg-sky-500/10 p-2.5 text-[11px] text-sky-100 break-words">
-                    <strong className="block text-[10px] uppercase tracking-wider text-sky-300 mb-0.5">
-                      Último resultado
-                    </strong>
-                    {selectedRuntime.last_result}
-                  </div>
-                )}
-
-                {/* Função, tarefa atual, entrega e cobrança */}
-                <dl className="space-y-2 border-t border-slate-800 pt-2.5 text-[11px]">
-                  <div>
-                    <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Função
-                    </dt>
-                    <dd className="text-slate-200 leading-relaxed mt-0.5 break-words">
-                      {selectedDef.mission}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Tarefa atual
-                    </dt>
-                    <dd className="text-slate-100 leading-relaxed mt-0.5 break-words">
-                      {selectedRuntime?.current_task || selectedDef.defaultTask}
-                    </dd>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
-                      <dt className="text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
-                        Entrega
-                      </dt>
-                      <dd className="text-slate-200 mt-0.5 leading-snug break-words">
-                        {selectedDef.delivery}
-                      </dd>
-                    </div>
-                    <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2">
-                      <dt className="text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
-                        Quem cobra
-                      </dt>
-                      <dd className="text-slate-200 mt-0.5 leading-snug break-words">
-                        {selectedDef.chargedBy}
-                      </dd>
-                    </div>
-                  </div>
-                </dl>
-
-                {/* Ajuda curta de câmera */}
-                <div className="rounded-lg border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-[10px] text-slate-400 leading-relaxed">
-                  Arraste para girar · Botão direito/2 dedos para mover · Roda/pinça para zoom · Clique em um agente para inspecionar · Duplo clique para focar · Teclas WASD, Q/E, 0 (geral), H (UI).
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Esquerda inferior (acima da barra de salas): Registro de atividades */}
-          <div className="hidden md:block absolute left-3 bottom-16 z-20 w-[330px] rounded-2xl border border-slate-700/80 bg-[#0d1628]/95 shadow-2xl">
-            <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800/80">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                Movimentação da Equipe
-              </span>
-              <button
-                type="button"
-                onClick={() => setLogMin((m) => !m)}
-                className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
-                aria-label={logMin ? "Expandir registro" : "Minimizar registro"}
-              >
-                {logMin ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-              </button>
-            </div>
-            {!logMin && (
-              <div className="max-h-36 overflow-y-auto px-3.5 py-2 space-y-1.5 text-[11px]">
-                {logs.length === 0 ? (
-                  <p className="text-slate-400">Aguardando próxima movimentação...</p>
-                ) : (
-                  logs.map((entry) => (
-                    <div key={entry.id} className="leading-snug text-slate-300 break-words">
-                      <span className="font-mono text-[10px] text-slate-500 mr-1.5">
-                        {entry.time}
-                      </span>
-                      {entry.text}
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Barra inferior: 6 Salas + Visão geral + Controles de exibição */}
-          <div className="absolute inset-x-3 bottom-3 z-20 flex justify-center pointer-events-none">
-            <div className="pointer-events-auto max-w-full rounded-2xl border border-slate-700/80 bg-[#0d1628]/95 px-2.5 py-2 shadow-2xl">
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setRoomsMin((m) => !m)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-slate-800 cursor-pointer"
-                  title={roomsMin ? "Expandir barra de salas" : "Recolher barra de salas"}
-                >
-                  {roomsMin ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-                  {roomsMin && <span>Salas</span>}
-                </button>
-
-                {!roomsMin && (
-                  <>
-                    {OFFICE_ROOM_ORDER.map((roomId) => {
-                      const room = OFFICE_ROOMS[roomId];
-                      const active = activeRoom === roomId;
-                      return (
-                        <button
-                          key={roomId}
-                          type="button"
-                          onClick={() => engineRef.current?.flyToRoom(roomId)}
-                          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors cursor-pointer ${
-                            active
-                              ? "bg-emerald-600 text-white"
-                              : "border border-slate-800 bg-slate-900 text-slate-200 hover:bg-slate-800"
-                          }`}
-                        >
-                          {room.name}
-                        </button>
-                      );
-                    })}
-
-                    <span className="mx-1 h-4 w-px bg-slate-700 hidden sm:inline-block" />
-
-                    <button
-                      type="button"
-                      onClick={() => setAutoRotate((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                        autoRotate
-                          ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
-                          : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
-                      }`}
-                      title="Girar câmera suavemente"
-                    >
-                      <RotateCw className="size-3" />
-                      <span className="hidden lg:inline">Girar</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setPaused((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                        paused
-                          ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
-                          : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
-                      }`}
-                      title={paused ? "Retomar equipe" : "Pausar equipe"}
-                    >
-                      {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
-                      <span className="hidden lg:inline">{paused ? "Retomar" : "Pausar"}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowNames((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                        showNames
-                          ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                          : "border-slate-800 bg-slate-900 text-slate-400 hover:bg-slate-800"
-                      }`}
-                      title="Mostrar ou ocultar nomes dos cargos"
-                    >
-                      <Tag className="size-3" />
-                      <span className="hidden sm:inline">Nomes</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowBubbles((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
-                        showBubbles
-                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
-                          : "border-slate-800 bg-slate-900 text-slate-400 hover:bg-slate-800"
-                      }`}
-                      title="Mostrar ou ocultar balões de fala"
-                    >
-                      <MessageSquareText className="size-3" />
-                      <span className="hidden sm:inline">Balões</span>
-                    </button>
                   </>
                 )}
               </div>
+
+              {/* Motivo de bloqueio ou erro */}
+              {selectedStatus?.block_reason && (
+                <div className="rounded-lg border border-red-400/35 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-200 break-words">
+                  <strong className="text-red-300">Motivo / Alerta: </strong>
+                  {selectedStatus.block_reason}
+                </div>
+              )}
+
+              {/* Último resultado */}
+              {selectedStatus?.last_result && (
+                <div className="rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-100 break-words">
+                  <strong className="text-sky-300">Último resultado: </strong>
+                  {selectedStatus.last_result}
+                </div>
+              )}
+
+              {/* Missão & Entrega */}
+              <div className="space-y-1 rounded-lg border border-white/10 bg-[#080f1d] p-2.5 text-[11px] text-slate-300">
+                <div>
+                  <span className="font-semibold text-slate-400">Missão: </span>
+                  {selectedDef.mission}
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-400">Entrega: </span>
+                  {selectedDef.delivery}
+                </div>
+                <div>
+                  <span className="font-semibold text-slate-400">Cobrado por: </span>
+                  {selectedDef.chargedBy}
+                </div>
+              </div>
+
+              {/* Eventos recentes deste agente (`public.agent_events`) */}
+              <div className="space-y-1.5 border-t border-white/10 pt-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Eventos recentes deste agente ({selectedAgentEvents.length})
+                </div>
+                {selectedAgentEvents.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    Nenhum evento recente registrado para este cargo.
+                  </p>
+                ) : (
+                  <ul className="space-y-1">
+                    {selectedAgentEvents.map((ev) => (
+                      <li
+                        key={ev.id}
+                        className="rounded-lg border border-white/5 bg-[#101a2d] px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <span className="font-semibold text-slate-200 truncate">
+                            {ev.event_type}
+                          </span>
+                          <span className="shrink-0 font-mono">{formatEventTime(ev.created_at)}</span>
+                        </div>
+                        {ev.message && (
+                          <p className="mt-0.5 text-slate-300 break-words leading-snug">
+                            {ev.message}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
+          )}
+        </aside>
+      )}
+
+      {/* Barra inferior de Salas e Controles de Câmera */}
+      {!uiHidden && (
+        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
+          <div className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-xl border border-white/15 bg-[#0b1322]/95 px-2 py-1.5 shadow-xl">
+            <button
+              type="button"
+              onClick={() => setRoomsMin((v) => !v)}
+              title={roomsMin ? "Mostrar barra de salas" : "Minimizar barra de salas"}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
+            >
+              {roomsMin ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            </button>
+
+            {!roomsMin && (
+              <>
+                <div className="flex items-center gap-1">
+                  {OFFICE_ROOM_ORDER.map((roomId) => (
+                    <button
+                      key={roomId}
+                      type="button"
+                      onClick={() => handleFlyToRoom(roomId)}
+                      className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        currentRoom === roomId
+                          ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/45"
+                          : "bg-white/5 text-slate-300 border border-transparent hover:bg-white/10 hover:text-white"
+                      }`}
+                    >
+                      {OFFICE_ROOMS[roomId].name}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mx-1 h-4 w-px shrink-0 bg-white/15" />
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleToggleAutoRotate}
+                    title="Girar câmera automaticamente"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                      autoRotate
+                        ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-200"
+                        : "border-white/10 bg-white/5 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <RotateCw className="size-3" />
+                    <span className="hidden md:inline">Girar</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleTogglePause}
+                    title={paused ? "Retomar animação" : "Pausar animação"}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                      paused
+                        ? "border-amber-400/45 bg-amber-500/20 text-amber-200"
+                        : "border-white/10 bg-white/5 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
+                    <span className="hidden md:inline">{paused ? "Retomar" : "Pausar"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleNames}
+                    title="Exibir ou ocultar nomes"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                      showNames
+                        ? "border-white/20 bg-white/10 text-white"
+                        : "border-white/10 bg-white/5 text-slate-400"
+                    }`}
+                  >
+                    <Tag className="size-3" />
+                    <span className="hidden md:inline">Nomes</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleBubbles}
+                    title="Exibir ou ocultar balões de status"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                      showBubbles
+                        ? "border-white/20 bg-white/10 text-white"
+                        : "border-white/10 bg-white/5 text-slate-400"
+                    }`}
+                  >
+                    <MessageSquare className="size-3" />
+                    <span className="hidden md:inline">Balões</span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-        </>
+        </div>
       )}
 
       {/* Toast discreto */}
       {toast && (
-        <div
-          role="status"
-          className="pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2 rounded-xl border border-emerald-500/50 bg-slate-900 px-4 py-2 text-xs font-semibold text-emerald-200 shadow-2xl max-w-[90vw] text-center"
-        >
+        <div className="pointer-events-none absolute left-1/2 top-20 z-30 -translate-x-1/2 rounded-lg border border-white/20 bg-[#0b1322]/95 px-3.5 py-2 text-xs font-semibold text-white shadow-xl">
           {toast}
         </div>
       )}
 
-      {/* Modais da conta */}
+      {/* Gaveta de Fila de Tarefas + Modais */}
+      <OfficeTasksDrawer
+        open={tasksOpen}
+        onClose={() => setTasksOpen(false)}
+        brainState={brainState}
+        brainAuthorized={brainAuthorized}
+        tasks={tasks}
+        loading={loading}
+        onRefresh={refreshNow}
+        onCreateTask={createTask}
+        onCancelTask={cancelTask}
+      />
+
       <OfficeRulesModal
         open={rulesOpen}
         onClose={() => setRulesOpen(false)}
         config={config}
-        badgeLabel={badgeLabel}
-        onOpenSettings={() => setSettingsOpen(true)}
+        brainState={brainState}
+        brainAuthRow={brainAuthRow}
+        onNavigateToCompanyDocs={onNavigateToCompanyDocs}
       />
+
       <OfficeSettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         config={config}
-        statuses={statuses}
-        onSaveConfig={updateConfig}
-        onResetConfig={resetAccountConfig}
+        onSave={saveOfficeConfig}
+        onReset={resetOfficeConfig}
+        onNavigateToCompanyDocs={onNavigateToCompanyDocs}
       />
     </div>
   );
-}
+};
 
-export default function AgentsOfficeTab({
+export const AgentsOfficeTab: React.FC<AgentsOfficeTabProps> = ({
   accountUserId,
-  companyData,
-  companyProfileReady = true,
-  onSyncCompanyIdentity,
-}: AgentsOfficeTabProps) {
+  onNavigateToCompanyDocs,
+}) => {
   return (
-    <AgentStatusProvider
-      accountUserId={accountUserId}
-      companyData={companyData}
-      companyProfileReady={companyProfileReady}
-      onSyncCompanyIdentity={onSyncCompanyIdentity}
-    >
-      <AgentsOfficeCanvasShell />
+    <AgentStatusProvider accountUserId={accountUserId}>
+      <AgentsOfficeInner onNavigateToCompanyDocs={onNavigateToCompanyDocs} />
     </AgentStatusProvider>
   );
-}
+};
+
+export default AgentsOfficeTab;

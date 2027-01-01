@@ -1,33 +1,40 @@
 import React, { useEffect } from "react";
-import { X, ShieldCheck, CalendarClock, Tag, Scale, Cpu } from "lucide-react";
-import { OfficeCompanyConfig } from "../../office/types";
+import { Building2, ExternalLink, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import {
+  BRAIN_STATE_LABELS,
+  BrainConnectionState,
+  DbBrainAuthorizationRow,
+  OfficeCompanyConfig,
+} from "../../office/types";
 
 interface OfficeRulesModalProps {
   open: boolean;
   onClose: () => void;
   config: OfficeCompanyConfig;
-  badgeLabel: string;
-  onOpenSettings: () => void;
+  brainState: BrainConnectionState;
+  brainAuthRow: DbBrainAuthorizationRow | null;
+  onNavigateToCompanyDocs?: () => void;
 }
 
-const GENERAL_OFFICE_RULES = [
-  "O escritório é individual por conta autenticada: nenhuma informação, tarefa, regra ou histórico de outra empresa pode aparecer aqui.",
-  "O nome exibido da empresa segue rigorosamente a razão social cadastrada no CNPJ desta conta.",
-  "Nenhuma proposta, lance ou ação externa em portal acontece sem autorização explícita do responsável pela conta.",
-  "Na Etapa 1 os dados exibidos são de demonstração local; na Etapa 2 serão alimentados em tempo real pelo Muse via Supabase protegido por RLS.",
-];
+function formatIsoDate(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("pt-BR");
+}
 
-export default function OfficeRulesModal({
+export const OfficeRulesModal: React.FC<OfficeRulesModalProps> = ({
   open,
   onClose,
   config,
-  badgeLabel,
-  onOpenSettings,
-}: OfficeRulesModalProps) {
+  brainState,
+  brainAuthRow,
+  onNavigateToCompanyDocs,
+}) => {
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -35,116 +42,178 @@ export default function OfficeRulesModal({
 
   if (!open) return null;
 
+  const isConnected = brainState === "connected";
+  const isAuthorized = config.brainAuthorization.enabled;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="office-rules-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+      onClick={onClose}
     >
-      <div className="w-full max-w-2xl max-h-[86vh] overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl">
-        {/* Cabeçalho */}
-        <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-800 bg-slate-900 px-6 py-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Mural de regras da conta"
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[88%] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0b1322] text-slate-100 shadow-2xl"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className="inline-block size-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: config.accent }}
-              />
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                Mural de Regras da Conta
-              </span>
-              <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                {badgeLabel}
-              </span>
-            </div>
-            <h2
-              id="office-rules-title"
-              className="mt-1 text-lg font-bold text-white break-words"
-            >
-              {config.legalName}
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {config.cnpj ? `CNPJ ${config.cnpj} · ` : ""}
-              Aprovador: <strong className="text-slate-200">{config.approverName}</strong>
+            <h2 className="text-base font-bold text-white">Mural de Regras &amp; Autorização</h2>
+            <p className="mt-0.5 truncate text-xs text-slate-400">
+              {config.hasRegisteredLegalName
+                ? config.legalName
+                : "Razão social não cadastrada em Certidões & Habilitação"}
+              {config.hasRegisteredCnpj ? ` · CNPJ ${config.cnpj}` : ""}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:bg-slate-700 hover:text-white cursor-pointer"
-            aria-label="Fechar mural de regras"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
+            aria-label="Fechar mural"
           >
             <X className="size-4" />
           </button>
         </div>
 
-        {/* Conteúdo */}
-        <div className="space-y-5 p-6 text-sm">
-          {/* Status do cérebro */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
-              <Cpu className="size-4 text-emerald-400" />
-              Autorização do Cérebro (Muse)
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-300">
-              {config.brainAuthorization.enabled ? (
-                <>
-                  <span className="font-semibold text-emerald-400">Autorizado nesta conta (simulação Etapa 1)</span>
-                  {config.brainAuthorization.authorizedBy
-                    ? ` por ${config.brainAuthorization.authorizedBy}`
-                    : ""}
-                  {config.brainAuthorization.scope ? ` — escopo: ${config.brainAuthorization.scope}.` : "."}
-                </>
-              ) : (
-                <>
-                  <span className="font-semibold text-amber-300">Desligado por padrão nesta conta.</span>{" "}
-                  Nenhuma ação real é executada sem autorização explícita.
-                  {config.stage1VisualPreview
-                    ? " A movimentação atual é apenas prévia visual da Etapa 1."
-                    : " A equipe permanece sentada aguardando ativação."}
-                </>
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Empresa da conta */}
+          {(!config.hasRegisteredLegalName || !config.hasRegisteredCnpj) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+              <div className="flex items-start gap-2.5">
+                <Building2 className="mt-0.5 size-4 shrink-0 text-amber-300" />
+                <div>
+                  <div className="font-bold text-amber-200">
+                    Dados da empresa incompletos nesta conta
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-amber-100/90">
+                    Cadastre a Razão Social e o CNPJ em <strong>Certidões &amp; Habilitação</strong>{" "}
+                    para identificá-los automaticamente no telão e no cabeçalho do escritório.
+                  </p>
+                </div>
+              </div>
+              {onNavigateToCompanyDocs && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onNavigateToCompanyDocs();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1.5 text-[11px] font-bold text-amber-200 border border-amber-400/40 hover:bg-amber-500/30"
+                >
+                  Abrir Certidões &amp; Habilitação
+                  <ExternalLink className="size-3.5" />
+                </button>
               )}
-            </p>
+            </div>
+          )}
+
+          {/* Autorização do cérebro */}
+          <section
+            className={`rounded-xl border p-3.5 text-xs ${
+              isConnected
+                ? "border-emerald-500/35 bg-emerald-500/10"
+                : isAuthorized
+                ? "border-amber-500/35 bg-amber-500/10"
+                : "border-slate-500/35 bg-slate-800/45"
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {isConnected ? (
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-emerald-400" />
+              ) : (
+                <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-300" />
+              )}
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <div className="font-bold text-white">{BRAIN_STATE_LABELS[brainState]}</div>
+                <p className="text-[11px] leading-relaxed text-slate-300">
+                  A autorização do cérebro é concedida <strong>individualmente por conta</strong>{" "}
+                  via <code className="rounded bg-black/30 px-1 text-[10px]">agent_brain_authorizations</code>.
+                  O cérebro só fica ativo quando tanto a plataforma quanto o responsável pela conta
+                  autorizam e não existe revogação registrada.
+                </p>
+                <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] sm:grid-cols-3">
+                  <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
+                    <span className="block text-[10px] text-slate-400">Autorização Gabriel</span>
+                    <strong className={brainAuthRow?.gabriel_authorized ? "text-emerald-300" : "text-slate-300"}>
+                      {brainAuthRow?.gabriel_authorized ? "Autorizado" : "Pendente"}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
+                    <span className="block text-[10px] text-slate-400">Autorização da Conta</span>
+                    <strong className={brainAuthRow?.account_authorized ? "text-emerald-300" : "text-slate-300"}>
+                      {brainAuthRow?.account_authorized ? "Autorizado" : "Pendente"}
+                    </strong>
+                  </div>
+                  <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
+                    <span className="block text-[10px] text-slate-400">Escopo</span>
+                    <strong className="text-slate-200">{config.brainAuthorization.scope || "—"}</strong>
+                  </div>
+                </div>
+                {(config.brainAuthorization.authorizedAt || config.brainAuthorization.revokedAt) && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-400">
+                    {config.brainAuthorization.authorizedAt && (
+                      <span>Autorizado em: {formatIsoDate(config.brainAuthorization.authorizedAt)}</span>
+                    )}
+                    {config.brainAuthorization.revokedAt && (
+                      <span className="text-red-300">
+                        Revogado em: {formatIsoDate(config.brainAuthorization.revokedAt)}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Aprovação & agenda */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-white/10 bg-[#101a2d] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Responsável pelas decisões
+              </div>
+              <div className="mt-1 text-xs font-semibold text-white">{config.approverName}</div>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-[#101a2d] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Janela de operação
+              </div>
+              <div className="mt-1 text-xs font-semibold text-white">{config.schedule}</div>
+            </div>
           </div>
 
-          {/* Critérios e regras da conta */}
-          <section>
-            <h3 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
-              <Scale className="size-4 text-sky-400" />
-              Regras e critérios desta conta
+          {/* Regras da conta */}
+          <section className="space-y-2">
+            <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+              Regras de ouro desta conta
             </h3>
-            <ul className="mt-2.5 space-y-2">
+            <ul className="space-y-1.5">
               {config.rules.map((rule, idx) => (
                 <li
                   key={idx}
-                  className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-800/50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-200"
+                  className="flex items-start gap-2 rounded-lg border border-white/10 bg-[#101a2d] px-3 py-2 text-xs text-slate-200"
                 >
-                  <span
-                    className="mt-1 inline-block size-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: config.accent }}
-                  />
+                  <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-emerald-500/20 text-[10px] font-bold text-emerald-300">
+                    {idx + 1}
+                  </span>
                   <span>{rule}</span>
                 </li>
               ))}
             </ul>
           </section>
 
-          {/* Categorias & Rotinas */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-              <h3 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
-                <Tag className="size-3.5 text-amber-400" />
-                Categorias acompanhadas
+          {/* Categorias & rotinas */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <section className="rounded-xl border border-white/10 bg-[#101a2d] p-3 space-y-2">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                Categorias priorizadas
               </h3>
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {config.categories.map((cat, idx) => (
                   <span
                     key={idx}
-                    className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200"
+                    className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] text-slate-200"
                   >
                     {cat}
                   </span>
@@ -152,55 +221,31 @@ export default function OfficeRulesModal({
               </div>
             </section>
 
-            <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-              <h3 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
-                <CalendarClock className="size-3.5 text-emerald-400" />
-                Horários e rotinas
+            <section className="rounded-xl border border-white/10 bg-[#101a2d] p-3 space-y-2">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                Rotinas definidas
               </h3>
-              <p className="mt-2 text-xs font-medium text-slate-200">{config.schedule}</p>
-              <ul className="mt-2 space-y-1.5 text-xs text-slate-400">
-                {config.routines.map((r, idx) => (
-                  <li key={idx}>• {r}</li>
+              <ul className="space-y-1 text-xs text-slate-300">
+                {config.routines.map((rt, idx) => (
+                  <li key={idx} className="leading-snug">
+                    • {rt}
+                  </li>
                 ))}
               </ul>
             </section>
           </div>
-
-          {/* Governança geral */}
-          <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-            <h3 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
-              <ShieldCheck className="size-4 text-emerald-400" />
-              Governança do Escritório dos Agentes
-            </h3>
-            <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed text-slate-300">
-              {GENERAL_OFFICE_RULES.map((item, idx) => (
-                <li key={idx}>• {item}</li>
-              ))}
-            </ul>
-          </section>
         </div>
 
-        {/* Rodapé */}
-        <div className="sticky bottom-0 flex items-center justify-between gap-3 border-t border-slate-800 bg-slate-900 px-6 py-3.5">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenSettings();
-            }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700 cursor-pointer"
-          >
-            Editar configurações da conta
-          </button>
+        <div className="flex justify-end border-t border-white/10 px-5 py-3">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 cursor-pointer"
+            className="rounded-lg bg-white/10 px-4 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
           >
-            Entendi
+            Fechar
           </button>
         </div>
       </div>
     </div>
   );
-}
+};

@@ -1,23 +1,27 @@
 // ═══════════════════════════════════════════════════════════════════════
-// MOTOR DE SIMULAÇÃO DO ESCRITÓRIO — A*, OBSTÁCULOS, RESERVAS E ROTINAS
+// MOTOR DE SIMULAÇÃO DO ESCRITÓRIO — ETAPA 2 (STATUS REAIS + A* SEM COLISÃO)
 //
-// Totalmente desacoplado de WebGL/DOM para permitir testes contínuos
-// acelerados de vários minutos em Vitest garantindo:
-// - 0 travessias de vidro/parede;
-// - 0 penetrações em obstáculos/mesas;
-// - Separação mínima entre agentes;
-// - Nenhum agente preso ou girando no mesmo local (watchdog + recuperação);
-// - Reação direta a mudanças de `AgentRuntimeStatus`.
+// - Totalmente desacoplado de WebGL/DOM para testes automatizados em Vitest.
+// - Sem caminhada aleatória permanente e sem textos de demonstração:
+//   * Cérebro desligado / Sem sinal: equipe sentada, zero simulação.
+//   * Cérebro conectado:
+//     - idle / queued / waiting / blocked / failed / offline: sentado no posto.
+//     - completed: conclui e retorna ao posto.
+//     - working: trabalha na mesa e só caminha quando tarefa/mensagem/metadata
+//       indicar deslocamento coerente (no máximo 1 vez por assinatura, sem loop).
+// - Balões usam exclusivamente `agent_status.message` real.
 // ═══════════════════════════════════════════════════════════════════════
 
 import {
   AGENTS_CATALOG,
+  AGENT_STATUS_LABELS,
   AgentRuntimeStatus,
-  AgentStatusKind,
+  BrainConnectionState,
   OfficeAgentDefinition,
   OfficeCompanyConfig,
   OfficeSimulationStats,
   OfficeSnapshot,
+  OfficialAgentKey,
 } from "./types";
 
 export interface Vec2 {
@@ -49,9 +53,6 @@ interface TripStop {
   point: Vec2;
   face: number;
   say?: string;
-  walkSay?: string;
-  replyTarget?: number;
-  replyText?: string;
   standSec?: number;
   key?: string;
   activity?: string;
@@ -59,7 +60,7 @@ interface TripStop {
 }
 
 interface ActiveTrip {
-  kind: "visit" | "spot" | "patrol" | "meeting" | "return";
+  kind: "visit" | "spot" | "meeting" | "return";
   stops: TripStop[];
   stopIndex: number;
   phase: "rise" | "go" | "talk" | "return";
@@ -78,7 +79,8 @@ interface AgentLeg {
 export interface SimAgent {
   idx: number;
   def: OfficeAgentDefinition;
-  agentId: string;
+  agentKey: OfficialAgentKey;
+  displayName: string;
   role: string;
   shortLabel: string;
   sector: string;
@@ -99,7 +101,6 @@ export interface SimAgent {
   timer: number;
   walkPhase: number;
   activity: string;
-  cooldownUntil: number;
   speakUntil: number;
   bubbleCooldownUntil: number;
   gesture: number;
@@ -112,12 +113,11 @@ export interface SimAgent {
   recoveryStage: number;
   progressMark: Vec2 | null;
   progressAt: number;
-  replyAt: number;
-  replyTarget: number;
-  replyText: string | null;
   riseThen: "stop" | "meetingExit" | null;
   meetingApproach: Vec2 | null;
   replanAfterSidestep: boolean;
+  lastMovementSignature: string;
+  lastAnnouncedMessage: string;
   runtimeStatus: AgentRuntimeStatus;
 }
 
@@ -126,7 +126,6 @@ interface RectObstacle {
   z1: number;
   x2: number;
   z2: number;
-  r?: undefined;
 }
 
 interface CircleObstacle {
@@ -145,10 +144,9 @@ interface AvoidCircle {
 
 interface SpeechQueueItem {
   agent: SimAgent;
-  text: string | null;
+  text: string;
   seconds: number;
   priority: number;
-  kind: "say" | "ambient";
   expiresAt: number;
 }
 
@@ -160,300 +158,77 @@ interface MeetingState {
   returns: Array<{ idx: number; spot: number; at: number; done: boolean }>;
 }
 
-const DEPART_ORDER = [1, 5, 9, 2, 6, 11, 3, 8, 13, 4, 7, 12, 10, 14, 16, 0, 15];
-
-const DEFAULT_WORKFLOW: Record<
-  number,
-  Array<{ to: number; purpose: string; say: string; reply: string }>
+const OFFICE_SPOTS: Record<
+  string,
+  { id: string; point: Vec2; face: number; standSec: number; purpose: string }
 > = {
-  1: [
-    {
-      to: 2,
-      purpose: "Entregando candidatas à Triagem",
-      say: "Triagem, fechei a fatia: termos, páginas e cursor registrados.",
-      reply: "Recebido. Filtro com motivo verificável e te devolvo o veredito.",
-    },
-    {
-      to: 3,
-      purpose: "Levando candidata ao Analista de Editais",
-      say: "Editais, esta candidata passou no filtro. Confere os itens escondidos?",
-      reply: "Confiro todos os lotes e te passo as armadilhas.",
-    },
-  ],
-  2: [
-    {
-      to: 3,
-      purpose: "Passando aprovada para leitura do edital",
-      say: "Aprovada na triagem. Lê o termo de referência inteiro?",
-      reply: "Leio inteiro, inclusive garantia e atestados.",
-    },
-    {
-      to: 4,
-      purpose: "Pedindo dossiê e link do PNCP",
-      say: "Dossiê, monta a pasta e confere o link oficial desta?",
-      reply: "Monto e só fecho com o link aberto na disputa certa.",
-    },
-  ],
-  3: [
-    {
-      to: 4,
-      purpose: "Entregando ficha de exigências",
-      say: "Ficha pronta: exigências e armadilhas marcadas para o dossiê.",
-      reply: "Perfeito, anexo ao dossiê e confiro o PNCP.",
-    },
-    {
-      to: 5,
-      purpose: "Alinhando especificação com o Cotador",
-      say: "Cotador, atenção à garantia: é o item que mais reprova.",
-      reply: "Anotado. Só produto 100% conforme, com link.",
-    },
-  ],
-  4: [
-    {
-      to: 5,
-      purpose: "Entregando dossiê para cotação",
-      say: "Dossiê fechado e PNCP conferido. Pode cotar item a item.",
-      reply: "Recebido. Uma cotação só, todos os itens.",
-    },
-    {
-      to: 15,
-      purpose: "Levando dossiê para auditoria",
-      say: "Auditor, dossiê e link conferidos. Valida antes do selo?",
-      reply: "Valido. Sem link certo, não passa.",
-    },
-  ],
-  5: [
-    {
-      to: 6,
-      purpose: "Entregando cotação para o cálculo do piso",
-      say: "Cotação completa, link em cada linha. Calcula o piso?",
-      reply: "Calculo pela fórmula da conta e te passo o veredito.",
-    },
-    {
-      to: 4,
-      purpose: "Conferindo item do dossiê com Dossiê/PNCP",
-      say: "Um item da cotação diverge do dossiê. Conferimos juntos?",
-      reply: "Conferimos agora, linha a linha.",
-    },
-  ],
-  6: [
-    {
-      to: 8,
-      purpose: "Passando piso fechado para Propostas",
-      say: "Piso fechado e interno. Prepara, mas não envia sem ordem.",
-      reply: "Preparo conferido e aguardo a ordem do responsável.",
-    },
-    {
-      to: 15,
-      purpose: "Mostrando cálculo do piso ao Auditor",
-      say: "Auditor, confere a conta do piso antes de eu liberar?",
-      reply: "Confiro. Fórmula da conta, sem misturar nada.",
-    },
-  ],
-  7: [
-    {
-      to: 8,
-      purpose: "Entregando pacote documental",
-      say: "Pacote documental pronto e dentro da validade.",
-      reply: "Recebido. Confiro empresa, itens e valores.",
-    },
-    {
-      to: 11,
-      purpose: "Alinhando vencimentos com Prazos",
-      say: "Prazos, duas certidões vencem esta semana. Agenda o alerta?",
-      reply: "Agendado, sem duplicar alerta.",
-    },
-  ],
-  8: [
-    {
-      to: 9,
-      purpose: "Alinhando proposta com Disputas e Lances",
-      say: "Proposta preparada. Sua estratégia de sessão está fechada?",
-      reply: "Fechada: posição-alvo, piso e mecanismo testado.",
-    },
-    {
-      to: 16,
-      purpose: "Pedindo parecer de Risco antes do envio",
-      say: "Risco, valida caixa e prazo antes de qualquer envio?",
-      reply: "Valido. Se não fechar, veto com motivo.",
-    },
-  ],
-  9: [
-    {
-      to: 16,
-      purpose: "Conferindo risco da sessão ao vivo",
-      say: "Sessão amanhã: risco de caixa e prazo está ok?",
-      reply: "Ok com o piso definido. Abaixo disso, para.",
-    },
-    {
-      to: 0,
-      purpose: "Levando estratégia da sessão ao Chefe",
-      say: "Chefe, estratégia pronta. Falta só a decisão do responsável.",
-      reply: "Ótimo. Levo a decisão com piso e posição-alvo.",
-    },
-  ],
-  10: [
-    {
-      to: 0,
-      purpose: "Reportando pós-vitória ao Chefe",
-      say: "Chefe, empenho e entrega andando. Recebimento no prazo.",
-      reply: "Registra a linha do tempo e me avisa se travar.",
-    },
-    {
-      to: 11,
-      purpose: "Alinhando prazos de contrato e entrega",
-      say: "Prazos, marca entrega e faturamento na agenda?",
-      reply: "Marcado, com alerta antes do vencimento.",
-    },
-  ],
-  11: [
-    {
-      to: 0,
-      purpose: "Levando fila de decisões ao Chefe",
-      say: "Chefe, fila de decisões de amanhã organizada por urgência.",
-      reply: "Perfeito. Decisão vencendo sem preparo não passa.",
-    },
-    {
-      to: 7,
-      purpose: "Cobrando vencimento de documento",
-      say: "Documentos, certidão vencendo: já renovou?",
-      reply: "Renovando hoje e atualizo o mapa.",
-    },
-  ],
-  12: [
-    {
-      to: 0,
-      purpose: "Apresentando nicho ao Chefe",
-      say: "Chefe, nicho menos disputado com CNAE conferido.",
-      reply: "Boa. Testa na próxima rodada e mede o retorno.",
-    },
-    {
-      to: 1,
-      purpose: "Passando termos novos ao Radar",
-      say: "Radar, sinônimos novos do nicho para sua próxima varredura.",
-      reply: "Incluo e esgoto as páginas da fatia.",
-    },
-  ],
-  13: [
-    {
-      to: 15,
-      purpose: "Reportando divergência ao Auditor",
-      say: "Auditor, achei divergência painel × PNCP. Bloqueia o selo?",
-      reply: "Bloqueado até corrigir, com motivo registrado.",
-    },
-    {
-      to: 4,
-      purpose: "Conferindo linha do painel com Dossiê/PNCP",
-      say: "Esta linha está sem dossiê no painel. É sua?",
-      reply: "É minha, completo agora e confiro o link.",
-    },
-  ],
-  14: [
-    {
-      to: 0,
-      purpose: "Entregando relatório da rodada ao Chefe",
-      say: "Chefe, antes × depois e lacunas declaradas no relatório.",
-      reply: "É assim que eu quero: sem lacuna escondida.",
-    },
-    {
-      to: 15,
-      purpose: "Passando log para conferência do Auditor",
-      say: "Auditor, log e cursor atualizados para sua conferência.",
-      reply: "Confiro e aponto o que faltar.",
-    },
-  ],
-  16: [
-    {
-      to: 8,
-      purpose: "Passando parecer de risco a Propostas",
-      say: "Parecer pronto: pode preparar, envio só com ordem.",
-      reply: "Entendido. Nada sai sem a ordem registrada.",
-    },
-    {
-      to: 0,
-      purpose: "Levando veto fundamentado ao Chefe",
-      say: "Chefe, veto fundamentado: motivo e o que destrava, por escrito.",
-      reply: "Recebido. Levo ao responsável com as opções.",
-    },
-  ],
-};
-
-const OFFICE_SPOTS: Array<{
-  id: string;
-  point: Vec2;
-  face: number;
-  standSec: number;
-  purpose: string;
-  say: string;
-}> = [
-  {
+  printer: {
     id: "printer",
     point: { x: -15.5, z: -1.15 },
     face: -Math.PI / 2,
-    standSec: 5,
-    purpose: "Imprimindo a folha da sessão",
-    say: "Imprimindo a folha da sessão e já volto para a mesa.",
+    standSec: 4.5,
+    purpose: "Imprimindo documento da disputa",
   },
-  {
+  water: {
     id: "water",
     point: { x: 15.7, z: 1.2 },
     face: Math.PI / 2,
-    standSec: 4.5,
-    purpose: "Pausa rápida no bebedouro",
-    say: "Água, respiro e de volta ao edital.",
+    standSec: 4,
+    purpose: "Pausa rápida no corredor",
   },
-  {
+  "board-fluxo": {
     id: "board-fluxo",
     point: { x: -16.7, z: -6 },
     face: -Math.PI / 2,
-    standSec: 5,
-    purpose: "Conferindo o fluxo da rodada no quadro",
-    say: "Conferindo o fluxo: radar, triagem, dossiê, cotação.",
+    standSec: 4.5,
+    purpose: "Conferindo o quadro de Captação",
   },
-  {
+  "board-sessao": {
     id: "board-sessao",
     point: { x: 16.9, z: -7.0 },
     face: Math.PI / 4,
-    standSec: 5,
-    purpose: "Conferindo o quadro da sessão ao vivo",
-    say: "Posição-alvo, piso e escada de descida: tudo no quadro.",
+    standSec: 4.5,
+    purpose: "Conferindo o quadro da sessão",
   },
-  {
+  "board-veto": {
     id: "board-veto",
     point: { x: 16.75, z: 6 },
     face: Math.PI / 2,
-    standSec: 5,
-    purpose: "Relendo o quadro de veto fundamentado",
-    say: "Motivo escrito e o que destrava. Sem exceção.",
+    standSec: 4.5,
+    purpose: "Conferindo o quadro de Auditoria",
   },
-  {
+  screen: {
     id: "screen",
     point: { x: -4.4, z: 5.0 },
     face: -Math.PI / 2,
-    standSec: 5,
+    standSec: 4.5,
     purpose: "Conferindo o telão da sala de reunião",
-    say: "Telão conferido: critérios desta conta, nada de outra.",
   },
-];
-
-const COBRANCAS_CHEFE = [
-  "Cobertura declarada? Quero termos, páginas e cursor.",
-  "Antes × depois no relatório, com lacunas escritas.",
-  "Sessão de amanhã tem prioridade sobre cobertura nova.",
-  "Quem bloqueia escreve o motivo e o que destrava.",
-];
-
-const COBRANCAS_AUDITOR = [
-  "Mostra o link do PNCP aberto na disputa certa.",
-  "Cotação incompleta não ganha Verificado.",
-  "Marca “Genérica” eu derrubo na hora.",
-  "Nada de misturar conta, critério ou histórico.",
-];
-
-const PATROL_PLAN: Record<number, number[]> = {
-  0: [1, 5, 9, 11, 2, 6, 14],
-  15: [4, 5, 6, 13, 8, 2, 7],
 };
+
+/** Palavras-chave que indicam deslocamento coerente para outro cargo ou ponto da sala. */
+const COHERENT_AGENT_HINTS: Array<{ key: OfficialAgentKey; patterns: RegExp }> = [
+  { key: "chefe", patterns: /\b(chefe|chefia|alinhamento|reuni[aã]o)\b/i },
+  { key: "radar", patterns: /\b(radar|varredura|busca)\b/i },
+  { key: "triagem", patterns: /\b(triagem|filtro)\b/i },
+  { key: "editais", patterns: /\b(edital|editais|termo de refer[eê]ncia)\b/i },
+  { key: "dossie_pncp", patterns: /\b(dossi[eê]|pncp)\b/i },
+  { key: "cotacao", patterns: /\b(cota[cç][aã]o|cotador)\b/i },
+  { key: "viabilidade", patterns: /\b(viabilidade|piso|imposto)\b/i },
+  { key: "documentos", patterns: /\b(certid[aã]o|certid[oõ]es|habilita[cç][aã]o|documento)\b/i },
+  { key: "propostas", patterns: /\b(proposta|portal|portais)\b/i },
+  { key: "lances", patterns: /\b(lance|disputa|sess[aã]o)\b/i },
+  { key: "prazos", patterns: /\b(prazo|agenda|alerta)\b/i },
+  { key: "pos_vitoria", patterns: /\b(p[oó]s-vit[oó]ria|empenho|contrato)\b/i },
+  { key: "mercado", patterns: /\b(concorrente|mercado|nicho)\b/i },
+  { key: "horasis_cockpit", patterns: /\b(cockpit|horasis)\b/i },
+  { key: "memoria_relatorios", patterns: /\b(mem[oó]ria|relat[oó]rio|hist[oó]rico)\b/i },
+  { key: "auditoria", patterns: /\b(auditor|auditoria|cobran[cç]a)\b/i },
+  { key: "risco", patterns: /\b(risco|conformidade|veto)\b/i },
+];
+
+const MOVEMENT_VERB_PATTERN =
+  /\b(levando|entregando|passando|visitando|alinhando|conferindo com|cobrando|indo|reuni[aã]o|imprimindo|quadro|tel[aã]o|ronda)\b/i;
 
 const NAV = { minX: -17.6, maxX: 17.6, minZ: -10.6, maxZ: 10.6, step: 0.5, pad: 0.26 };
 const NAV_NX = Math.floor((NAV.maxX - NAV.minX) / NAV.step) + 1;
@@ -467,11 +242,6 @@ function angleDiff(a: number, b: number): number {
   return ((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
 }
 
-function initialCooldown(idx: number, base: number): number {
-  const rank = DEPART_ORDER.indexOf(idx);
-  return base + 2.2 + (rank < 0 ? 16 : rank) * 3.1;
-}
-
 export interface OfficeSimCallbacks {
   onLog?: (text: string) => void;
   onToast?: (msg: string) => void;
@@ -480,6 +250,7 @@ export interface OfficeSimCallbacks {
 
 export class OfficeSimulation {
   config: OfficeCompanyConfig;
+  brainState: BrainConnectionState;
   agents: SimAgent[] = [];
   simTime = 0;
   stats: OfficeSimulationStats;
@@ -488,48 +259,42 @@ export class OfficeSimulation {
   private obstacles: Obstacle[] = [];
   private navStatic: Uint8Array;
   private reservations: Record<string, number> = {};
-  private lastDeparture = -10;
-  private directorAt = 0;
-  private nextPatrol: Record<number, number> = { 0: 38, 15: 92 };
-  private patrolRound: Record<number, number> = { 0: 0, 15: 0 };
   private speechQueue: SpeechQueueItem[] = [];
   private lastBubbleStart = -10;
-  private nextAmbientSpeech = 3.2;
-  private ambientCount = 0;
-  private speechCursor = 0;
-  private rngSeed = 1234567;
+  private nextMessageRotation = 6;
+  private messageCursor = 0;
   private callbacks: OfficeSimCallbacks;
   private isNarrowViewport = false;
 
   constructor(
     config: OfficeCompanyConfig,
     statuses: AgentRuntimeStatus[],
-    callbacks: OfficeSimCallbacks = {},
-    seed?: number
+    brainState: BrainConnectionState,
+    callbacks: OfficeSimCallbacks = {}
   ) {
     this.config = config;
+    this.brainState = brainState;
     this.callbacks = callbacks;
-    this.rngSeed = ((seed ?? Date.now()) >>> 0) || 1;
     this.stats = this.createEmptyStats();
 
-    // Monta os 17 agentes aplicando eventuais overrides de assento/setor da conta
     const seats = this.resolveAgentSeats(config);
-    const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+    const statusMap = new Map(statuses.map((s) => [s.agent_key, s]));
 
     this.agents = AGENTS_CATALOG.map((def, idx) => {
       const seatInfo = seats[idx];
-      const sector = config.agentSectors[def.role] || config.agentSectors[def.legacyRoleKey] || def.sector;
+      const sector = config.agentSectors[def.agentKey] || config.agentSectors[def.role] || def.sector;
       const fx = Math.sin(seatInfo.facing);
       const fz = Math.cos(seatInfo.facing);
       const sideX = Math.cos(seatInfo.facing);
       const sideZ = -Math.sin(seatInfo.facing);
-      const runtime = statusMap.get(def.agentId) || this.fallbackRuntime(def, config);
+      const runtime = statusMap.get(def.agentKey) || this.fallbackRuntime(def, config);
 
       return {
         idx,
         def,
-        agentId: def.agentId,
-        role: def.role,
+        agentKey: def.agentKey,
+        displayName: runtime.agent_name || def.role,
+        role: runtime.role_name || def.role,
         shortLabel: def.shortLabel,
         sector,
         seat: { x: seatInfo.x, z: seatInfo.z },
@@ -552,7 +317,6 @@ export class OfficeSimulation {
         timer: 0,
         walkPhase: idx * 1.31,
         activity: this.defaultActivityForStatus(runtime),
-        cooldownUntil: initialCooldown(idx, 0),
         speakUntil: 0,
         bubbleCooldownUntil: 0,
         gesture: 0,
@@ -565,12 +329,11 @@ export class OfficeSimulation {
         recoveryStage: 0,
         progressMark: null,
         progressAt: 0,
-        replyAt: 0,
-        replyTarget: -1,
-        replyText: null,
         riseThen: null,
         meetingApproach: null,
         replanAfterSidestep: false,
+        lastMovementSignature: "",
+        lastAnnouncedMessage: "",
         runtimeStatus: runtime,
       };
     });
@@ -590,15 +353,11 @@ export class OfficeSimulation {
       }
     }
 
-    if (this.movementEnabled()) {
-      this.speak(
-        this.agents[0],
-        this.previewMode()
-          ? "Prévia visual: assim a equipe caminha e conversa."
-          : "Bom dia, equipe. Rodada organizada: cada cargo na sua entrega.",
-        5.2,
-        3
-      );
+    // Avalia status iniciais se o cérebro já entrou conectado
+    if (this.brainState === "connected") {
+      for (const a of this.agents) {
+        this.reactToRuntimeStatus(a, null);
+      }
     }
   }
 
@@ -624,16 +383,23 @@ export class OfficeSimulation {
   }
 
   private fallbackRuntime(def: OfficeAgentDefinition, cfg: OfficeCompanyConfig): AgentRuntimeStatus {
-    const now = new Date().toISOString();
     return {
-      agent_id: def.agentId,
+      agent_key: def.agentKey,
       company_id: cfg.companyId,
+      agent_name: def.role,
       role_name: def.role,
-      status: cfg.brainAuthorization.enabled || cfg.stage1VisualPreview ? "working" : "idle",
-      current_task: def.defaultTask,
-      message: def.defaultSpeech,
-      started_at: now,
-      updated_at: now,
+      status: this.brainState === "disabled" ? "idle" : "offline",
+      raw_status: this.brainState === "disabled" ? "idle" : "offline",
+      task_id: null,
+      task_title: "",
+      message: "",
+      progress: null,
+      metadata: null,
+      last_seen_at: null,
+      block_reason: null,
+      last_result: null,
+      is_stale: this.brainState !== "disabled",
+      has_db_record: false,
     };
   }
 
@@ -642,7 +408,7 @@ export class OfficeSimulation {
     if (!cfg.agentSeats) return resolved;
 
     AGENTS_CATALOG.forEach((def, idx) => {
-      const custom = cfg.agentSeats?.[def.role] || cfg.agentSeats?.[def.legacyRoleKey] || cfg.agentSeats?.[def.agentId];
+      const custom = cfg.agentSeats?.[def.agentKey] || cfg.agentSeats?.[def.role];
       if (!custom) return;
       const x = Number(custom.x);
       const z = Number(custom.z);
@@ -662,142 +428,268 @@ export class OfficeSimulation {
     return resolved;
   }
 
-  setSeed(n: number): void {
-    this.rngSeed = (Number(n) >>> 0) || 1;
-  }
-
   setNarrowViewport(narrow: boolean): void {
     this.isNarrowViewport = narrow;
   }
 
-  private rand(): number {
-    this.rngSeed |= 0;
-    this.rngSeed = (this.rngSeed + 0x6d2b79f5) | 0;
-    let t = Math.imul(this.rngSeed ^ (this.rngSeed >>> 15), 1 | this.rngSeed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  }
-
-  brainEnabled(): boolean {
-    return this.config.brainAuthorization.enabled === true;
-  }
-
-  /**
-   * Prévia visual na Etapa 1: ativa quando `stage1VisualPreview` está ligado
-   * e o cérebro ainda não está autorizado — sempre claramente identificada como
-   * demonstração/prévia, sem fingir execução real.
-   */
-  previewMode(): boolean {
-    return !this.brainEnabled() && this.config.stage1VisualPreview;
-  }
-
-  movementEnabled(): boolean {
-    return this.brainEnabled() || this.previewMode();
+  isBrainConnected(): boolean {
+    return this.brainState === "connected";
   }
 
   private maxWalkers(): number {
     return this.config.movement.maxWalkers;
   }
 
-  private patrolInterval(): number {
-    return this.config.movement.patrolIntervalSec;
-  }
-
   private maxBubblesNow(): number {
     return this.isNarrowViewport ? 1 : 2;
   }
 
-  private canAgentWalk(agent: SimAgent): boolean {
-    if (!this.movementEnabled()) return false;
-    const st = agent.runtimeStatus.status;
-    // Agentes offline, bloqueados, com erro ou ociosos nunca simulam trabalho caminhando
-    if (st === "offline" || st === "blocked" || st === "error" || st === "idle") {
-      return false;
-    }
-    return true;
-  }
-
   private defaultActivityForStatus(rt: AgentRuntimeStatus): string {
+    if (this.brainState === "disabled") {
+      return "Cérebro desligado — aguardando autorização";
+    }
+    if (this.brainState === "no_signal" || rt.status === "offline") {
+      return "Sem sinal";
+    }
     switch (rt.status) {
       case "working":
-        return "Trabalhando na mesa";
+        return rt.task_title ? `Trabalhando: ${rt.task_title}` : "Trabalhando no posto";
+      case "queued":
+        return rt.task_title ? `Na fila: ${rt.task_title}` : "Tarefa na fila";
       case "waiting":
-        return "Aguardando decisão ou etapa";
+        return rt.message || "Aguardando informação ou aprovação";
       case "blocked":
-        return rt.block_reason ? `Bloqueado: ${rt.block_reason}` : "Bloqueado — aguardando destravamento";
-      case "error":
-        return rt.block_reason ? `Erro: ${rt.block_reason}` : "Erro na execução";
-      case "done":
-        return rt.last_result ? `Concluído: ${rt.last_result}` : "Entrega concluída";
+        return rt.block_reason ? `Bloqueado: ${rt.block_reason}` : "Bloqueado";
+      case "failed":
+        return rt.block_reason ? `Falhou: ${rt.block_reason}` : "Falhou na execução";
+      case "completed":
+        return rt.last_result ? `Concluído: ${rt.last_result}` : "Última tarefa concluída";
       case "idle":
-        return "Aguardando trabalho";
-      case "offline":
       default:
-        return "Sem sinal";
+        return "Disponível no posto";
     }
   }
 
-  /** Atualiza configuração e/ou status em tempo real sem teleportar a equipe à toa. */
-  syncConfigAndStatuses(nextConfig: OfficeCompanyConfig, nextStatuses: AgentRuntimeStatus[]): void {
-    const prevModeKey = `${this.config.companyId}|${this.brainEnabled()}|${this.previewMode()}`;
-    this.config = nextConfig;
-    const nextModeKey = `${this.config.companyId}|${this.brainEnabled()}|${this.previewMode()}`;
+  /**
+   * Atualiza configuração, estado do cérebro e status reais do Supabase sem
+   * recriar a cena nem gerar loops.
+   */
+  syncFromSupabase(
+    nextConfig: OfficeCompanyConfig,
+    nextStatuses: AgentRuntimeStatus[],
+    nextBrainState: BrainConnectionState
+  ): void {
+    const prevAccount = this.config.accountUserId;
+    const prevBrain = this.brainState;
 
-    const map = new Map(nextStatuses.map((s) => [s.agent_id, s]));
+    this.config = nextConfig;
+    this.brainState = nextBrainState;
+
+    const map = new Map(nextStatuses.map((s) => [s.agent_key, s]));
     for (const agent of this.agents) {
-      const prevSt = agent.runtimeStatus.status;
-      const nextRt = map.get(agent.agentId) || this.fallbackRuntime(agent.def, nextConfig);
+      const prevStatus = agent.runtimeStatus;
+      const nextRt = map.get(agent.agentKey) || this.fallbackRuntime(agent.def, nextConfig);
       agent.runtimeStatus = nextRt;
+      agent.displayName = nextRt.agent_name || agent.def.role;
+      agent.role = nextRt.role_name || agent.def.role;
       agent.sector =
-        nextConfig.agentSectors[agent.role] ||
-        nextConfig.agentSectors[agent.def.legacyRoleKey] ||
+        nextConfig.agentSectors[agent.agentKey] ||
+        nextConfig.agentSectors[agent.def.role] ||
         agent.def.sector;
 
       if (!agent.trip) {
         agent.activity = this.defaultActivityForStatus(nextRt);
       }
 
-      // Se agente entrou em offline/blocked/error enquanto caminhava, cancela deslocamento e volta ao posto
-      if (
-        (nextRt.status === "offline" || nextRt.status === "blocked" || nextRt.status === "error") &&
-        agent.trip &&
-        agent.trip.phase !== "return"
-      ) {
-        this.cancelTrip(agent, nextRt.status === "offline" ? "sem sinal" : "status bloqueado/erro");
-      }
+      this.reactToRuntimeStatus(agent, prevStatus);
+    }
 
-      // Destaque imediato no balão ao transicionar para blocked/error/done
-      if (prevSt !== nextRt.status) {
-        if (nextRt.status === "blocked" || nextRt.status === "error") {
-          this.showBubble(
+    // Troca de conta ou desligamento/perda de sinal do cérebro -> retorna imediatamente aos postos
+    if (prevAccount !== nextConfig.accountUserId || (prevBrain === "connected" && nextBrainState !== "connected")) {
+      this.resetToSeats();
+    }
+  }
+
+  private reactToRuntimeStatus(agent: SimAgent, prev: AgentRuntimeStatus | null): void {
+    const rt = agent.runtimeStatus;
+
+    // Sem conexão do cérebro ou agente sem sinal -> limpa balão e volta ao posto
+    if (this.brainState !== "connected" || rt.status === "offline") {
+      agent.speakUntil = 0;
+      agent.bubbleText = "";
+      agent.lastAnnouncedMessage = "";
+      if (agent.trip && agent.trip.phase !== "return") {
+        this.cancelTrip(agent, "sem sinal");
+      }
+      return;
+    }
+
+    // Estados que devem permanecer sentados no posto (idle, queued, waiting, blocked, failed, completed)
+    if (rt.status !== "working") {
+      agent.lastMovementSignature = "";
+      if (agent.trip && agent.trip.phase !== "return" && agent.trip.kind !== "meeting") {
+        this.cancelTrip(agent, AGENT_STATUS_LABELS[rt.status]);
+      }
+    }
+
+    // Exibe balão real SOMENTE quando `agent_status.message` real mudou (sem inventar resultado)
+    const realMsg = (rt.message || "").trim();
+    if (realMsg && realMsg !== agent.lastAnnouncedMessage) {
+      agent.lastAnnouncedMessage = realMsg;
+      const priority = rt.status === "blocked" || rt.status === "failed" ? 3 : 2;
+      this.speak(agent, realMsg, 4.8, priority);
+    } else if (!realMsg && prev?.message) {
+      agent.lastAnnouncedMessage = "";
+    }
+
+    // Se `working`, verifica se a tarefa/mensagem/metadata indica deslocamento coerente (no máximo 1 vez por assinatura)
+    if (rt.status === "working" && !this.meeting) {
+      const moveSig = `${rt.task_id || ""}|${rt.task_title}|${rt.message}|${String(
+        rt.metadata?.target_agent_key || rt.metadata?.spot || ""
+      )}`;
+      if (moveSig !== agent.lastMovementSignature && this.seatedAndFree(agent)) {
+        const started = this.tryStartCoherentWorkTrip(agent);
+        if (started) {
+          agent.lastMovementSignature = moveSig;
+        }
+      }
+    }
+  }
+
+  /**
+   * Inicia caminhada coerente APENAS quando o próprio status `working` (via
+   * `metadata.target_agent_key`, `metadata.spot`, ou texto explícito em
+   * `task_title`/`message`) indicar deslocamento a outro cargo ou ponto da sala.
+   * Nunca faz caminhada aleatória permanente.
+   */
+  private tryStartCoherentWorkTrip(agent: SimAgent): boolean {
+    if (!this.isBrainConnected() || this.activeWalkers() >= this.maxWalkers()) return false;
+
+    const rt = agent.runtimeStatus;
+    const meta = rt.metadata || {};
+
+    // 1. Destino explícito via metadata.spot
+    const spotKey = typeof meta.spot === "string" ? meta.spot.trim() : "";
+    if (spotKey && OFFICE_SPOTS[spotKey]) {
+      return this.launchSpotTrip(agent, OFFICE_SPOTS[spotKey], rt.message || undefined);
+    }
+
+    // 2. Destino explícito via metadata.target_agent_key
+    const explicitTargetKey =
+      typeof meta.target_agent_key === "string" ? meta.target_agent_key.trim().toLowerCase() : "";
+    if (explicitTargetKey && explicitTargetKey !== agent.agentKey) {
+      const target = this.agents.find((a) => a.agentKey === explicitTargetKey);
+      if (target) {
+        return this.launchVisitTrip(agent, target, rt.task_title || `Alinhando com ${target.role}`, rt.message || undefined);
+      }
+    }
+
+    // 3. Inferência conservadora: exige verbo de deslocamento + menção a ponto ou outro cargo
+    const combined = `${rt.task_title || ""} ${rt.message || ""}`.trim();
+    if (!combined || !MOVEMENT_VERB_PATTERN.test(combined)) {
+      return false;
+    }
+
+    if (/\b(imprim|impressora)\b/i.test(combined)) {
+      return this.launchSpotTrip(agent, OFFICE_SPOTS.printer, rt.message || undefined);
+    }
+    if (/\b(tel[aã]o)\b/i.test(combined)) {
+      return this.launchSpotTrip(agent, OFFICE_SPOTS.screen, rt.message || undefined);
+    }
+    if (/\b(quadro)\b/i.test(combined)) {
+      const boardSpot =
+        agent.def.roomId === "captacao"
+          ? OFFICE_SPOTS["board-fluxo"]
+          : agent.def.roomId === "controle"
+          ? OFFICE_SPOTS["board-veto"]
+          : OFFICE_SPOTS["board-sessao"];
+      return this.launchSpotTrip(agent, boardSpot, rt.message || undefined);
+    }
+
+    for (const hint of COHERENT_AGENT_HINTS) {
+      if (hint.key === agent.agentKey) continue;
+      if (hint.patterns.test(combined)) {
+        const target = this.agents.find((a) => a.agentKey === hint.key);
+        if (target) {
+          return this.launchVisitTrip(
             agent,
-            nextRt.block_reason || nextRt.message || "Atenção: etapa bloqueada.",
-            5.0
+            target,
+            rt.task_title || `Alinhando com ${target.role}`,
+            rt.message || undefined
           );
-        } else if (nextRt.status === "done" && nextRt.last_result) {
-          this.showBubble(agent, `Concluído: ${nextRt.last_result}`, 4.6);
-        } else if (nextRt.status === "offline") {
-          agent.speakUntil = 0;
-          agent.bubbleText = "";
         }
       }
     }
 
-    if (prevModeKey !== nextModeKey) {
-      this.resetToSeats();
-    }
+    return false;
+  }
+
+  private launchVisitTrip(
+    agent: SimAgent,
+    target: SimAgent,
+    purpose: string,
+    realSay?: string
+  ): boolean {
+    const key = `visit:${target.idx}`;
+    if (this.isReservedByOther(key, agent)) return false;
+    if (!this.destinationFree(target.visitPoint, agent.idx, target.idx)) return false;
+    const face = Math.atan2(target.pos.x - target.visitPoint.x, target.pos.z - target.visitPoint.z);
+    if (!this.reserve(key, agent)) return false;
+    this.startTrip(
+      agent,
+      [
+        {
+          point: { ...target.visitPoint },
+          face,
+          say: realSay,
+          standSec: 4.5,
+          key,
+          activity: purpose,
+        },
+      ],
+      purpose,
+      "visit"
+    );
+    this.callbacks.onLog?.(`${agent.displayName}: ${purpose}.`);
+    return true;
+  }
+
+  private launchSpotTrip(
+    agent: SimAgent,
+    spot: { id: string; point: Vec2; face: number; standSec: number; purpose: string },
+    realSay?: string
+  ): boolean {
+    const key = `spot:${spot.id}`;
+    if (this.isReservedByOther(key, agent)) return false;
+    if (!this.destinationFree(spot.point, agent.idx, -1)) return false;
+    if (!this.reserve(key, agent)) return false;
+    this.startTrip(
+      agent,
+      [
+        {
+          point: { ...spot.point },
+          face: spot.face,
+          say: realSay,
+          standSec: spot.standSec,
+          key,
+          activity: spot.purpose,
+        },
+      ],
+      spot.purpose,
+      "spot"
+    );
+    this.callbacks.onLog?.(`${agent.displayName}: ${spot.purpose}.`);
+    return true;
   }
 
   resetToSeats(): void {
     this.reservations = {};
     this.meeting = null;
-    this.lastDeparture = this.simTime - 10;
     this.speechQueue = [];
-    this.nextAmbientSpeech = this.simTime + 3.2;
     this.lastBubbleStart = -10;
     this.callbacks.onMeetingChanged?.(false);
 
-    this.agents.forEach((a, i) => {
+    this.agents.forEach((a) => {
       a.trip = null;
       a.leg = null;
       a.path = [];
@@ -810,16 +702,12 @@ export class OfficeSimulation {
       a.mode = "sit";
       a.sit = 1;
       a.activity = this.defaultActivityForStatus(a.runtimeStatus);
-      a.cooldownUntil = initialCooldown(i, this.simTime);
       a.speakUntil = 0;
       a.bubbleCooldownUntil = 0;
       a.bubbleText = "";
-      a.replyAt = 0;
       a.prevX = a.pos.x;
       a.prevZ = a.pos.z;
     });
-
-    this.nextPatrol = { 0: this.simTime + 38, 15: this.simTime + 92 };
   }
 
   // ── Mapa de obstáculos + A* ──────────────────────────────────────────
@@ -853,7 +741,7 @@ export class OfficeSimulation {
     MEETING_SPOTS.forEach((s) => this.addRectC(s.x, s.z, 0.66, 0.66));
     this.addRectC(0, 5.0, 4.6, 1.9);
 
-    // Divisórias envidraçadas com portas em x = -12, 0, 12
+    // Divisórias de vidro com portas em x = -12, 0, 12
     [
       [-18, -13.2],
       [-10.8, -1.2],
@@ -1088,7 +976,6 @@ export class OfficeSimulation {
       pts.push({ x: goal.x, z: goal.z });
     }
 
-    // Suavização por linha de visão livre
     const smooth: Vec2[] = [pts[0]];
     let anchor = 0;
     while (anchor < pts.length - 1) {
@@ -1147,7 +1034,7 @@ export class OfficeSimulation {
     return this.reservations[key] != null && this.reservations[key] !== agent.idx;
   }
 
-  // ── Balões de fala racionados ────────────────────────────────────────
+  // ── Balões de fala reais (`agent_status.message`) ────────────────────
 
   speakingCount(): number {
     let n = 0;
@@ -1157,39 +1044,11 @@ export class OfficeSimulation {
     return n;
   }
 
-  private lineForAgent(agent: SimAgent): string {
-    const rt = agent.runtimeStatus;
-    if (rt.status === "offline") return "";
-    if (rt.status === "blocked" || rt.status === "error") {
-      return rt.block_reason || rt.message || "Etapa bloqueada — aguardando ação.";
-    }
-    if (rt.status === "done" && rt.last_result) {
-      return `Entrega concluída: ${rt.last_result}`;
-    }
-    const preview = this.previewMode();
-    if (agent.trip && agent.trip.phase === "return") {
-      return preview ? "Prévia: voltando ao meu posto." : "Voltando ao meu posto.";
-    }
-    if (agent.mode === "meetSit") {
-      return preview
-        ? "Prévia de reunião — sem execução real."
-        : "Em reunião: cobertura, piso, veto e decisão.";
-    }
-    if (agent.trip && agent.mode !== "sit") {
-      const stop = agent.trip.stops[agent.trip.stopIndex];
-      if (stop?.walkSay) return stop.walkSay;
-      return `${preview ? "Prévia: " : ""}${agent.activity}.`;
-    }
-    if (rt.message) return rt.message;
-    if (preview) return agent.def.previewSeatedLine;
-    return agent.def.defaultSpeech;
-  }
-
   private showBubble(agent: SimAgent, rawText: string, seconds = 4.6): boolean {
-    if (agent.runtimeStatus.status === "offline") return false;
+    if (!this.isBrainConnected() || agent.runtimeStatus.status === "offline") return false;
     let text = String(rawText || "").trim();
-    if (text.length > 112) text = text.slice(0, 109).trim() + "…";
     if (!text) return false;
+    if (text.length > 112) text = text.slice(0, 109).trim() + "…";
     agent.bubbleText = text;
     agent.speakUntil = this.simTime + Math.max(3.8, Math.min(5.2, seconds));
     agent.bubbleCooldownUntil = agent.speakUntil + 2.2;
@@ -1200,21 +1059,21 @@ export class OfficeSimulation {
     return true;
   }
 
-  speak(
-    agent: SimAgent,
-    text: string | null,
-    seconds = 4.6,
-    priority = 1,
-    kind: "say" | "ambient" = "say"
-  ): boolean {
-    if (!this.movementEnabled()) return false;
+  speak(agent: SimAgent, text: string | null, seconds = 4.6, priority = 1): boolean {
+    if (!this.isBrainConnected()) return false;
     if (agent.runtimeStatus.status === "offline") return false;
+    const clean = String(text || "").trim();
+    if (!clean) return false;
     if (this.simTime < agent.bubbleCooldownUntil) return false;
     if (this.speakingCount() < this.maxBubblesNow() && this.simTime >= this.lastBubbleStart + 0.9) {
-      return this.showBubble(agent, kind === "ambient" ? this.lineForAgent(agent) : text || "", seconds);
+      return this.showBubble(agent, clean, seconds);
     }
     for (const q of this.speechQueue) {
-      if (q.agent === agent && q.kind === kind) return false;
+      if (q.agent === agent) {
+        q.text = clean;
+        q.priority = Math.max(q.priority, priority);
+        return true;
+      }
     }
     if (this.speechQueue.length >= 4) {
       if (priority < 2) return false;
@@ -1223,11 +1082,10 @@ export class OfficeSimulation {
     }
     this.speechQueue.push({
       agent,
-      text,
+      text: clean,
       seconds,
       priority,
-      kind,
-      expiresAt: this.simTime + 7,
+      expiresAt: this.simTime + 8,
     });
     return true;
   }
@@ -1246,39 +1104,30 @@ export class OfficeSimulation {
     this.speechQueue.sort((a, b) => b.priority - a.priority);
     const q = this.speechQueue.shift();
     if (q) {
-      this.showBubble(q.agent, q.kind === "ambient" ? this.lineForAgent(q.agent) : q.text || "", q.seconds);
+      this.showBubble(q.agent, q.text, q.seconds);
     }
   }
 
-  private ambientSpeech(): void {
-    if (!this.movementEnabled() || this.simTime < this.nextAmbientSpeech) return;
-    this.nextAmbientSpeech = this.simTime + 8 + this.rand() * 4;
-    this.ambientCount++;
-    const wantWalker = this.ambientCount % 2 === 0;
+  /**
+   * Rodízio suave exibindo EXCLUSIVAMENTE `agent_status.message` real de agentes
+   * ativos no banco (nunca inventa frases nem fala por agentes sem mensagem).
+   */
+  private rotateRealStatusMessages(): void {
+    if (!this.isBrainConnected() || this.simTime < this.nextMessageRotation) return;
+    this.nextMessageRotation = this.simTime + 9.5;
     for (let k = 0; k < this.agents.length; k++) {
-      const agent = this.agents[(this.speechCursor + k) % this.agents.length];
-      if (this.simTime < agent.bubbleCooldownUntil || agent.runtimeStatus.status === "offline") {
-        continue;
-      }
-      const walking =
-        Boolean(agent.trip) && agent.mode !== "sit" && agent.mode !== "meetSit" && agent.mode !== "stand";
-      const seated = agent.mode === "sit" || agent.mode === "meetSit";
-      if (wantWalker ? walking : seated) {
-        this.speechCursor = (agent.idx + 1) % this.agents.length;
-        this.speak(agent, null, 4.6, 1, "ambient");
-        return;
-      }
+      const agent = this.agents[(this.messageCursor + k) % this.agents.length];
+      if (agent.runtimeStatus.status === "offline") continue;
+      if (this.simTime < agent.bubbleCooldownUntil) continue;
+      const realMsg = (agent.runtimeStatus.message || "").trim();
+      if (!realMsg) continue;
+      this.messageCursor = (agent.idx + 1) % this.agents.length;
+      this.speak(agent, realMsg, 4.6, 1);
+      return;
     }
   }
 
-  // ── Log helper ───────────────────────────────────────────────────────
-
-  private logTrip(text: string): void {
-    const prefix = this.previewMode() ? "Prévia visual: " : "";
-    this.callbacks.onLog?.(`${prefix}${text}`);
-  }
-
-  // ── Máquina de viagens e diretor ─────────────────────────────────────
+  // ── Viagens, Reunião (somente com cérebro conectado) e Recuperação ───
 
   activeWalkers(): number {
     let n = 0;
@@ -1286,17 +1135,6 @@ export class OfficeSimulation {
       if (a.trip && a.mode !== "sit" && a.mode !== "meetSit") n++;
     }
     return n;
-  }
-
-  private roleIndex(nameOrId: string | number): number {
-    if (typeof nameOrId === "number") return nameOrId >= 0 && nameOrId < this.agents.length ? nameOrId : -1;
-    for (let i = 0; i < this.agents.length; i++) {
-      const a = this.agents[i];
-      if (a.role === nameOrId || a.def.legacyRoleKey === nameOrId || a.agentId === nameOrId) {
-        return i;
-      }
-    }
-    return -1;
   }
 
   private seatedAndFree(agent: SimAgent): boolean {
@@ -1331,7 +1169,6 @@ export class OfficeSimulation {
     agent.waitTime = 0;
     agent.recoveryStage = 0;
     agent.progressMark = null;
-    this.lastDeparture = this.simTime;
     this.stats.tripsStarted++;
   }
 
@@ -1362,7 +1199,6 @@ export class OfficeSimulation {
     if (stop.activity) agent.activity = stop.activity;
     if (!this.beginLeg(agent, stop.point, { type: "stop", stop })) {
       this.stats.cancellations++;
-      this.logTrip(`${agent.role} cancelou o deslocamento: destino sem rota livre. Voltando ao posto.`);
       this.releaseStopKeys(agent);
       this.returnHome(agent);
     }
@@ -1387,9 +1223,9 @@ export class OfficeSimulation {
     }
     if (!this.beginLeg(agent, agent.standPoint, { type: "home" })) {
       agent.mode = "stand";
-      agent.timer = 3.5;
+      agent.timer = 3.0;
       agent.leg = { type: "retryHome" };
-      agent.activity = "Aguardando corredor livre para voltar";
+      agent.activity = "Aguardando corredor livre";
     }
   }
 
@@ -1406,10 +1242,6 @@ export class OfficeSimulation {
     agent.leg = null;
     agent.path = [];
     agent.activity = this.defaultActivityForStatus(agent.runtimeStatus);
-    agent.cooldownUntil = this.simTime + (this.previewMode() ? 34 : 44) + this.rand() * 42;
-    if (agent.idx === 0 || agent.idx === 15) {
-      this.nextPatrol[agent.idx] = this.simTime + this.patrolInterval() * (0.8 + this.rand() * 0.45);
-    }
     if (kind && kind !== "return") this.stats.tripsCompleted++;
   }
 
@@ -1417,11 +1249,11 @@ export class OfficeSimulation {
     if (!agent.trip || agent.trip.phase === "return") return;
     this.stats.cancellations++;
     this.releaseStopKeys(agent);
-    this.logTrip(`${agent.role} interrompeu o deslocamento (${reason}) e volta ao posto.`);
     agent.trip.stops = [];
     agent.trip.stopIndex = 0;
     agent.trip.kind = "return";
     agent.trip.startedAt = this.simTime;
+    this.callbacks.onLog?.(`${agent.displayName} retornando ao posto (${reason}).`);
     this.returnHome(agent);
   }
 
@@ -1454,14 +1286,9 @@ export class OfficeSimulation {
         return;
       }
       agent.mode = "stand";
-      agent.timer = stop.standSec || 5;
+      agent.timer = stop.standSec || 4.5;
       if (agent.trip) agent.trip.phase = "talk";
-      if (stop.say) this.speak(agent, stop.say, 5, 2);
-      if (stop.replyTarget != null && stop.replyText) {
-        agent.replyAt = this.simTime + 2.6;
-        agent.replyTarget = stop.replyTarget;
-        agent.replyText = stop.replyText;
-      }
+      if (stop.say) this.speak(agent, stop.say, 4.8, 2);
       return;
     }
     agent.mode = "stand";
@@ -1474,296 +1301,68 @@ export class OfficeSimulation {
       this.returnHome(agent);
       return;
     }
-    if (!agent.trip) {
-      agent.mode = "sit";
+    const trip = agent.trip;
+    if (!trip) {
+      this.returnHome(agent);
       return;
     }
-    const stop = agent.trip.stops[agent.trip.stopIndex];
-    if (stop?.key) this.release(stop.key, agent);
-    agent.trip.stopIndex++;
-    if (agent.trip.stopIndex < agent.trip.stops.length) this.beginStop(agent);
-    else this.returnHome(agent);
-  }
-
-  private workflowOptions(agent: SimAgent) {
-    const configured =
-      this.config.workflow?.[agent.role] || this.config.workflow?.[agent.def.legacyRoleKey];
-    if (Array.isArray(configured) && configured.length) {
-      const out: Array<{ to: number; purpose: string; say: string; reply: string }> = [];
-      for (const item of configured) {
-        const to =
-          typeof item === "string"
-            ? this.roleIndex(item)
-            : item && item.to != null
-            ? this.roleIndex(item.to)
-            : -1;
-        if (to < 0 || to === agent.idx || !this.agents[to]) continue;
-        out.push({
-          to,
-          purpose:
-            (typeof item === "object" && item.purpose) || `Alinhando entrega com ${this.agents[to].role}`,
-          say:
-            (typeof item === "object" && item.say) ||
-            `Passando para alinhar a entrega com você, ${this.agents[to].shortLabel}.`,
-          reply:
-            (typeof item === "object" && item.reply) || "Recebido. Registro e te devolvo o andamento.",
-        });
-      }
-      if (out.length) return out;
-    }
-    return (DEFAULT_WORKFLOW[agent.idx] || []).slice();
-  }
-
-  private tryVisit(agent: SimAgent): boolean {
-    let options = this.workflowOptions(agent);
-    if (!options.length) return false;
-    const rot = Math.floor(this.simTime / 47 + agent.idx) % options.length;
-    options = options.slice(rot).concat(options.slice(0, rot));
-
-    for (const opt of options) {
-      const target = this.agents[opt.to];
-      if (!this.seatedAndFree(target) || target.runtimeStatus.status === "offline") continue;
-      const key = `visit:${opt.to}`;
-      if (this.isReservedByOther(key, agent)) continue;
-      if (!this.destinationFree(target.visitPoint, agent.idx, opt.to)) continue;
-      if (!this.reserve(key, agent)) continue;
-
-      const face = Math.atan2(target.seat.x - target.visitPoint.x, target.seat.z - target.visitPoint.z);
-      const preview = this.previewMode();
-      this.startTrip(
-        agent,
-        [
-          {
-            point: { ...target.visitPoint },
-            face,
-            say: preview ? `Prévia: alinhamento com ${target.shortLabel}.` : opt.say,
-            walkSay: preview ? `Prévia: a caminho de ${target.shortLabel}.` : `A caminho de ${target.shortLabel}.`,
-            replyTarget: opt.to,
-            replyText: preview ? "Prévia: recebido, obrigado." : opt.reply,
-            standSec: 5.5 + this.rand() * 2,
-            key,
-          },
-        ],
-        opt.purpose,
-        "visit"
-      );
-      this.logTrip(`${agent.role} levantou para: ${opt.purpose.toLowerCase()} (${target.shortLabel}).`);
-      return true;
-    }
-    return false;
-  }
-
-  private trySpot(agent: SimAgent): boolean {
-    const rot = Math.floor(this.simTime / 31 + agent.idx * 2) % OFFICE_SPOTS.length;
-    const order = OFFICE_SPOTS.slice(rot).concat(OFFICE_SPOTS.slice(0, rot));
-    for (const spot of order) {
-      const key = `spot:${spot.id}`;
-      if (this.isReservedByOther(key, agent)) continue;
-      if (!this.destinationFree(spot.point, agent.idx, -1)) continue;
-      if (!this.reserve(key, agent)) continue;
-      const preview = this.previewMode();
-      this.startTrip(
-        agent,
-        [
-          {
-            point: { ...spot.point },
-            face: spot.face,
-            say: preview ? `Prévia: ${spot.purpose.toLowerCase()}.` : spot.say,
-            walkSay: preview ? `Prévia: a caminho — ${spot.purpose.toLowerCase()}.` : `${spot.purpose}.`,
-            standSec: spot.standSec,
-            key,
-          },
-        ],
-        spot.purpose,
-        "spot"
-      );
-      this.logTrip(`${agent.role} levantou para: ${spot.purpose.toLowerCase()}.`);
-      return true;
-    }
-    return false;
-  }
-
-  private startPatrol(agent: SimAgent): boolean {
-    const configuredStops =
-      this.config.patrolStops &&
-      (agent.idx === 0 ? this.config.patrolStops.chief : this.config.patrolStops.auditor);
-    let plan = PATROL_PLAN[agent.idx] || [];
-    if (Array.isArray(configuredStops) && configuredStops.length) {
-      const mapped = configuredStops
-        .map((n) => this.roleIndex(n))
-        .filter((i) => i >= 0 && i !== agent.idx);
-      if (mapped.length >= 2) plan = mapped;
-    }
-
-    const round = this.patrolRound[agent.idx]++;
-    const stops: TripStop[] = [];
-    const lines = agent.idx === 0 ? COBRANCAS_CHEFE : COBRANCAS_AUDITOR;
-    for (let i = 0; i < plan.length && stops.length < 3; i++) {
-      const target = this.agents[plan[(round * 3 + i) % plan.length]];
-      if (!this.seatedAndFree(target)) continue;
-      const key = `visit:${target.idx}`;
-      if (this.isReservedByOther(key, agent) || !this.destinationFree(target.visitPoint, agent.idx, target.idx)) {
-        continue;
-      }
-      if (!this.reserve(key, agent)) continue;
-      const preview = this.previewMode();
-      stops.push({
-        point: { ...target.visitPoint },
-        face: Math.atan2(target.seat.x - target.visitPoint.x, target.seat.z - target.visitPoint.z),
-        say: preview ? `Prévia: ronda de conferência com ${target.shortLabel}.` : lines[(round + i) % lines.length],
-        walkSay: preview ? `Prévia: ronda até ${target.shortLabel}.` : `Ronda: próximo, ${target.shortLabel}.`,
-        replyTarget: target.idx,
-        replyText: preview ? "Prévia: conferido, obrigado." : "Entendido. Registro, ajusto e te mostro a evidência.",
-        standSec: 5,
-        key,
-        activity: `${agent.idx === 0 ? "Ronda de cobrança: " : "Ronda de auditoria: "}${target.shortLabel}`,
-      });
-    }
-
-    if (stops.length < 2) {
-      stops.forEach((s) => s.key && this.release(s.key, agent));
-      this.nextPatrol[agent.idx] = this.simTime + 16;
-      return false;
-    }
-
-    this.stats.patrols++;
-    this.startTrip(
-      agent,
-      stops,
-      agent.idx === 0 ? "Ronda de cobrança pelas salas" : "Ronda de auditoria pelas salas",
-      "patrol"
-    );
-    this.logTrip(`${agent.role} saiu em ronda com paradas diante de funcionários específicos.`);
-    return true;
-  }
-
-  private director(): void {
-    if (!this.movementEnabled()) return;
-    if (this.simTime < this.directorAt) return;
-    this.directorAt = this.simTime + 0.4;
-    this.stats.maxWalkers = Math.max(this.stats.maxWalkers, this.activeWalkers());
-    if (this.meeting) {
-      this.processMeeting();
-      return;
-    }
-    if (this.activeWalkers() >= this.maxWalkers() || this.simTime - this.lastDeparture < 3) return;
-
-    // Rondas do Chefe (0) e Auditor (15), nunca ambos simultaneamente
-    for (let p = 0; p < 2; p++) {
-      const patroller = this.agents[p === 0 ? 0 : 15];
-      const other = this.agents[p === 0 ? 15 : 0];
-      if (
-        this.canAgentWalk(patroller) &&
-        this.simTime >= this.nextPatrol[patroller.idx] &&
-        this.seatedAndFree(patroller) &&
-        !other.trip
-      ) {
-        if (this.activeWalkers() < this.maxWalkers()) {
-          if (this.startPatrol(patroller)) return;
-        } else {
-          return;
-        }
-      }
-    }
-
-    const candidates = this.agents
-      .filter(
-        (a) =>
-          a.idx !== 0 &&
-          a.idx !== 15 &&
-          this.canAgentWalk(a) &&
-          this.seatedAndFree(a) &&
-          this.simTime >= a.cooldownUntil
-      )
-      .sort((a, b) => a.cooldownUntil - b.cooldownUntil);
-
-    for (const agent of candidates) {
-      const went =
-        this.rand() < 0.18
-          ? this.trySpot(agent) || this.tryVisit(agent)
-          : this.tryVisit(agent) || this.trySpot(agent);
-      if (went) return;
-      agent.cooldownUntil = this.simTime + 14;
+    const finished = trip.stops[trip.stopIndex];
+    if (finished?.key) this.release(finished.key, agent);
+    trip.stopIndex++;
+    if (trip.stopIndex < trip.stops.length) {
+      this.beginStop(agent);
+    } else {
+      this.returnHome(agent);
     }
   }
 
-  // ── Reunião agora ────────────────────────────────────────────────────
-
+  /**
+   * Reunião agora — liberada APENAS com cérebro autorizado e conectado com sinal recente.
+   */
   callMeeting(): boolean {
-    if (!this.movementEnabled()) {
-      this.callbacks.onToast?.("Cérebro desligado nesta conta — ative a prévia visual ou aguarde autorização explícita.");
-      this.callbacks.onLog?.(
-        "Cérebro desligado. Nenhum agente executa trabalho nesta conta até a autorização explícita ser registrada."
+    if (!this.isBrainConnected()) {
+      this.callbacks.onToast?.(
+        this.brainState === "disabled"
+          ? "Cérebro desligado — aguardando autorização nesta conta."
+          : "Sem sinal do cérebro — aguardando status recente dos agentes."
       );
       return false;
     }
     if (this.meeting) {
-      this.callbacks.onToast?.("A reunião já está em andamento.");
+      this.callbacks.onToast?.("A reunião já está em andamento na sala da Chefia.");
       return false;
     }
 
-    let ids = [0, 1, 5, 6, 9, 11, 15, 16];
-    if (this.config.meetingParticipants?.length) {
-      const mapped: number[] = [];
-      for (const n of this.config.meetingParticipants) {
-        const i = this.roleIndex(n);
-        if (i >= 0 && !mapped.includes(i)) mapped.push(i);
+    // Convoca até 8 agentes que possuem sinal recente (não offline)
+    const eligible = this.agents
+      .filter((a) => a.runtimeStatus.status !== "offline")
+      .slice(0, MEETING_SPOTS.length);
+
+    if (eligible.length === 0) {
+      this.callbacks.onToast?.("Nenhum agente com sinal recente disponível para reunião.");
+      return false;
+    }
+
+    const queue: Array<{ idx: number; spot: number; at: number; sent: boolean }> = [];
+    eligible.forEach((agent, i) => {
+      if (agent.trip && agent.trip.phase !== "return") {
+        this.cancelTrip(agent, "chamado para reunião");
       }
-      if (mapped.length >= 2) ids = mapped.slice(0, 8);
-    }
-
-    // Filtra apenas agentes que podem participar (não offline)
-    ids = ids.filter((id) => this.agents[id]?.runtimeStatus.status !== "offline");
-    if (ids.length < 2) {
-      this.callbacks.onToast?.("Não há agentes disponíveis com sinal ativo para reunião.");
-      return false;
-    }
-
-    const spotFor: Record<number, number> = {};
-    let nextSpot = 0;
-    ids.forEach((id) => {
-      if (id === 0) spotFor[id] = 7;
-      else spotFor[id] = nextSpot++;
+      this.reserve(`meeting:${i}`, agent);
+      queue.push({ idx: agent.idx, spot: i, at: this.simTime + i * 1.6, sent: false });
     });
-
-    const queue: MeetingState["queue"] = [];
-    for (let i = 0; i < ids.length; i++) {
-      const spotIdx = spotFor[ids[i]];
-      const key = `meeting:${spotIdx}`;
-      if (!this.reserve(key, this.agents[ids[i]])) {
-        queue.forEach((q) => this.release(`meeting:${q.spot}`, this.agents[q.idx]));
-        this.callbacks.onToast?.("Sala de reunião ocupada agora. Tente em instantes.");
-        return false;
-      }
-      queue.push({ idx: ids[i], spot: spotIdx, at: this.simTime + i * 1.7, sent: false });
-    }
 
     this.meeting = {
       queue,
       phase: "gather",
-      gatherDeadline: this.simTime + 75,
+      gatherDeadline: this.simTime + 80,
       endsAt: 0,
       returns: [],
     };
     this.stats.meetings++;
     this.callbacks.onMeetingChanged?.(true);
-
-    this.speak(
-      this.agents[0],
-      this.previewMode()
-        ? "Prévia visual de reunião — sem execução real."
-        : `Reunião rápida: cobertura, piso, veto e próxima decisão de ${this.config.approverName}.`,
-      5.2,
-      3
-    );
-    this.logTrip(
-      "Reunião chamada pelo Chefe. Participantes a caminho, um de cada vez, cada um para sua cadeira reservada."
-    );
-    this.callbacks.onToast?.(
-      this.previewMode()
-        ? "Prévia visual de reunião — a equipe está se reunindo na sala da Chefia."
-        : "Reunião chamada — a equipe está se reunindo na sala da Chefia."
-    );
+    this.callbacks.onLog?.("Reunião convocada na sala da Chefia.");
+    this.callbacks.onToast?.("Reunião chamada — agentes com sinal recente a caminho da sala da Chefia.");
     return true;
   }
 
@@ -1798,11 +1397,10 @@ export class OfficeSimulation {
               face: s.facing,
               key: `meeting:${q.spot}`,
               finalSeat: { seat, facing: s.facing, modeAfter: "meetSit" },
-              walkSay: this.previewMode() ? "Prévia: a caminho da sala de reunião." : "A caminho da reunião.",
               activity: "Em reunião na sala da Chefia",
             },
           ],
-          agent.idx === 0 ? "Conduzindo a reunião" : "A caminho da reunião",
+          "A caminho da reunião",
           "meeting"
         );
         q.sent = true;
@@ -1811,23 +1409,10 @@ export class OfficeSimulation {
       const allSeated = m.queue.every((item) => this.agents[item.idx].mode === "meetSit");
       if (allSeated) {
         m.phase = "seated";
-        m.endsAt = this.simTime + 26;
+        m.endsAt = this.simTime + 22;
         m.queue.forEach((item) => {
           this.agents[item.idx].activity = "Em reunião na sala da Chefia";
         });
-        this.speak(
-          this.agents[0],
-          this.previewMode()
-            ? "Prévia: todos sentados na sala de reunião."
-            : "Todos a postos. Cobertura, piso, veto e decisão — nessa ordem.",
-          5.2,
-          3
-        );
-        this.logTrip(
-          `Reunião em andamento com todos sentados. O restante da equipe segue ${
-            this.previewMode() ? "na prévia visual." : "trabalhando nas mesas."
-          }`
-        );
       } else if (this.simTime > m.gatherDeadline) {
         m.phase = "seated";
         m.endsAt = this.simTime + 4;
@@ -1840,10 +1425,10 @@ export class OfficeSimulation {
       m.returns = m.queue.map((item, i) => ({
         idx: item.idx,
         spot: item.spot,
-        at: this.simTime + i * 1.5,
+        at: this.simTime + i * 1.4,
         done: false,
       }));
-      this.logTrip("Reunião encerrada. Cada participante volta ao seu posto, sem aglomeração na porta.");
+      this.callbacks.onLog?.("Reunião encerrada. Participantes retornando aos postos.");
     }
 
     if (m.phase === "return") {
@@ -1883,14 +1468,9 @@ export class OfficeSimulation {
       if (allHome) {
         this.meeting = null;
         this.callbacks.onMeetingChanged?.(false);
-        this.logTrip(
-          "Equipe de volta aos postos. A maioria segue sentada; deslocamentos só com propósito, em rodízio."
-        );
       }
     }
   }
-
-  // ── Recuperação de agente parado/preso ───────────────────────────────
 
   private recover(agent: SimAgent, reason: string): void {
     if (agent.mode !== "walk" || !agent.leg) return;
@@ -1935,15 +1515,13 @@ export class OfficeSimulation {
       agent.mode = "stand";
       agent.timer = 3;
       agent.leg = { type: "retryHome" };
-      agent.activity = "Aguardando corredor livre para voltar";
+      agent.activity = "Aguardando corredor livre";
       agent.recoveryStage = 0;
     } else {
       this.cancelTrip(agent, reason);
       agent.recoveryStage = 0;
     }
   }
-
-  // ── Atualização por agente e passo da simulação ──────────────────────
 
   private turnToward(agent: SimAgent, target: number, maxRate: number, dt: number): void {
     const d = angleDiff(target, agent.heading);
@@ -1952,15 +1530,6 @@ export class OfficeSimulation {
   }
 
   private updateAgent(agent: SimAgent, dt: number): void {
-    if (agent.replyAt && this.simTime >= agent.replyAt) {
-      const target = this.agents[agent.replyTarget];
-      if (target && (target.mode === "sit" || target.mode === "stand" || target.mode === "meetSit")) {
-        this.speak(target, agent.replyText, 4.6, 2);
-      }
-      agent.replyAt = 0;
-      agent.replyText = null;
-    }
-
     if (agent.mode === "sit") {
       agent.sit = Math.min(1, agent.sit + dt * 2.6);
       agent.vel.x = 0;
@@ -2029,9 +1598,8 @@ export class OfficeSimulation {
     }
 
     if (agent.trip && agent.trip.kind !== "meeting" && agent.trip.phase !== "return") {
-      const tripLimit = agent.trip.kind === "patrol" ? 230 : 130;
-      if (this.simTime - agent.trip.startedAt > tripLimit) {
-        this.cancelTrip(agent, "tempo máximo do deslocamento");
+      if (this.simTime - agent.trip.startedAt > 120) {
+        this.cancelTrip(agent, "tempo limite do deslocamento");
       }
     }
 
@@ -2107,11 +1675,7 @@ export class OfficeSimulation {
           blockedAhead = true;
           const otherPriority = o.trip?.kind === "meeting" ? 100 : o.idx;
           const myPriority = agent.trip?.kind === "meeting" ? 100 : agent.idx;
-          if (o.mode === "stand" || otherPriority < myPriority) {
-            yieldFactor = Math.min(yieldFactor, 0.12);
-          } else {
-            yieldFactor = Math.min(yieldFactor, 0.45);
-          }
+          yieldFactor = Math.min(yieldFactor, o.mode === "stand" || otherPriority < myPriority ? 0.12 : 0.45);
         }
       }
     }
@@ -2200,9 +1764,11 @@ export class OfficeSimulation {
 
   step(dt: number): void {
     this.simTime += dt;
-    this.director();
+    if (this.meeting) {
+      this.processMeeting();
+    }
     this.processSpeechQueue();
-    this.ambientSpeech();
+    this.rotateRealStatusMessages();
 
     for (const a of this.agents) {
       a.prevX = a.pos.x;
@@ -2220,7 +1786,7 @@ export class OfficeSimulation {
       a.inObstacle = Boolean(inside);
     }
 
-    // Garantia de separação mínima sem empurrar ninguém para dentro de vidro/mesa
+    // Separação mínima sem empurrar ninguém para dentro de vidro/mobília
     for (let i = 0; i < this.agents.length; i++) {
       for (let j = i + 1; j < this.agents.length; j++) {
         const a = this.agents[i];
@@ -2279,7 +1845,6 @@ export class OfficeSimulation {
       }
     }
 
-    // Monitoramento de aglomeração
     for (const ca of this.agents) {
       if (ca.sit >= 0.6) continue;
       let n = 0;
@@ -2294,7 +1859,6 @@ export class OfficeSimulation {
     this.stats.maxWalkers = Math.max(this.stats.maxWalkers, this.activeWalkers());
   }
 
-  /** Avança N segundos em passos fixos de 1/30 s (útil para testes contínuos). */
   stepSeconds(seconds: number): OfficeSnapshot {
     let remaining = Math.min(Math.max(seconds || 0, 0), 1800);
     while (remaining > 0) {
@@ -2306,47 +1870,28 @@ export class OfficeSimulation {
   }
 
   statusDisplayFor(agent: SimAgent): string {
-    const rt = agent.runtimeStatus;
-    if (rt.status === "offline") return "Sem sinal";
-    if (rt.status === "blocked") {
-      return rt.block_reason ? `Bloqueado · ${rt.block_reason}` : "Bloqueado";
-    }
-    if (rt.status === "error") {
-      return rt.block_reason ? `Erro · ${rt.block_reason}` : "Erro na execução";
-    }
-    if (rt.status === "done") {
-      return rt.last_result ? `Concluído · ${rt.last_result}` : "Entrega concluída";
-    }
-    if (this.previewMode()) {
-      return agent.trip
-        ? `Prévia visual: ${agent.activity}`
-        : rt.status === "waiting"
-        ? "Prévia visual · aguardando ordem"
-        : "Prévia visual — cérebro desligado";
-    }
-    if (!this.brainEnabled()) {
+    if (this.brainState === "disabled") {
       return "Cérebro desligado — aguardando autorização";
+    }
+    if (this.brainState === "no_signal" || agent.runtimeStatus.status === "offline") {
+      return "Sem sinal";
     }
     if (agent.mode === "meetSit") return "Em reunião na sala da Chefia";
     if (agent.trip) return agent.activity;
-    const configured =
-      this.config.statuses[agent.role] || this.config.statuses[agent.def.legacyRoleKey];
-    if (configured) return configured;
-    if (rt.status === "waiting") return "Aguardando decisão ou próxima etapa";
-    if (rt.status === "idle") return "Aguardando trabalho";
-    if (agent.idx === 8) return "Trabalhando na mesa · aguardando ordem para enviar";
-    if (agent.idx === 15) return "Trabalhando na mesa · conferindo regras";
-    return "Trabalhando na mesa";
+    return this.defaultActivityForStatus(agent.runtimeStatus);
   }
 
   snapshot(): OfficeSnapshot {
     let walkers = 0;
     let seated = 0;
+    let workingNow = 0;
     const list = this.agents.map((a) => {
       if (a.trip && a.mode !== "sit" && a.mode !== "meetSit") walkers++;
       if (a.mode === "sit" || a.mode === "meetSit") seated++;
+      if (a.runtimeStatus.status === "working") workingNow++;
       return {
-        agentId: a.agentId,
+        agentKey: a.agentKey,
+        name: a.displayName,
         role: a.role,
         mode: a.mode,
         runtimeStatus: a.runtimeStatus.status,
@@ -2363,18 +1908,19 @@ export class OfficeSimulation {
 
     return {
       simTime: +this.simTime.toFixed(1),
+      brainState: this.brainState,
       company: {
         legalName: this.config.legalName,
         cnpj: this.config.cnpj,
-        isDemo: this.config.isDemo,
         companyId: this.config.companyId,
         categories: this.config.categories.slice(),
       },
       brainAuthorization: { ...this.config.brainAuthorization },
       companySelectorPresent: false,
+      totalAgents: this.agents.length,
+      workingNow,
       walkers,
       seated,
-      preview: this.previewMode(),
       bubbles: this.speakingCount(),
       meeting: Boolean(this.meeting),
       meetingPhase: this.meeting ? this.meeting.phase : null,

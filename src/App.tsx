@@ -871,14 +871,9 @@ export default function App() {
                   <AgentsOfficeTab
                     key={supabaseUser.id}
                     accountUserId={supabaseUser.id}
-                    companyData={companyData}
-                    companyProfileReady={companyLoadedForUserId === supabaseUser.id}
-                    onSyncCompanyIdentity={(patch) => {
-                      setCompanyData((prev) => ({
-                        ...prev,
-                        razonSocial: patch.razonSocial ?? prev.razonSocial,
-                        cnpj: patch.cnpj ?? prev.cnpj,
-                      }));
+                    onNavigateToCompanyDocs={() => {
+                      setDocsSubView("certs");
+                      setActiveTab("documents");
                     }}
                   />
                 ) : activeTab === "documents" ? (

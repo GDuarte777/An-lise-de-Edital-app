@@ -2,12 +2,13 @@
 // MOTOR 3D NATIVO — ESCRITÓRIO DOS AGENTES DE LICITAÇÕES (THREE.JS)
 //
 // - Cena 100% nativa (sem iframe, sem HTML externo).
-// - Preserva as 6 salas de vidro (Captação, Preparo, Execução, Suporte,
-//   Reunião/Chefia, Controle), 17 personagens articulados, mobiliário,
-//   telão dinâmico por conta, placas de nome e balões de fala em rodízio.
-// - Câmera livre com rotação, zoom, pan, foco em salas/agentes, teclado,
-//   mouse e toque/pinça via OrbitControls.
-// - Dispose completo ao desmontar ou trocar de conta (zero vazamento).
+// - Preserva 6 salas de vidro, 17 cargos oficiais, mobiliário e telão.
+// - Reage em tempo real aos 8 estados reais de `public.agent_status`
+//   (`idle`, `queued`, `working`, `waiting`, `blocked`, `completed`,
+//   `failed`, `offline`) e ao estado do cérebro (`disabled`, `no_signal`,
+//   `connected`).
+// - Projeção 2D com clamping nas margens para evitar cortes em telas estreitas.
+// - Dispose completo ao desmontar ou trocar de conta.
 // ═══════════════════════════════════════════════════════════════════════
 
 import * as THREE from "three";
@@ -17,6 +18,8 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
   AGENT_STATUS_COLORS,
   AgentRuntimeStatus,
+  BRAIN_STATE_LABELS,
+  BrainConnectionState,
   OFFICE_ROOMS,
   OfficeCompanyConfig,
   OfficeRoomId,
@@ -42,9 +45,7 @@ export function isWebGLAvailable(): boolean {
 function detectSoftwareWebGL(): boolean {
   try {
     const probe = document.createElement("canvas");
-    const gl =
-      probe.getContext("webgl2") ||
-      probe.getContext("webgl");
+    const gl = probe.getContext("webgl2") || probe.getContext("webgl");
     if (!gl) return true;
     const dbg = gl.getExtension("WEBGL_debug_renderer_info");
     const rendererStr = String(
@@ -91,6 +92,7 @@ interface AgentDomOverlay {
   bubble: HTMLDivElement;
   tag: HTMLButtonElement;
   dot: HTMLSpanElement;
+  labelSpan: HTMLSpanElement;
 }
 
 export interface OfficeSceneCallbacks {
@@ -110,6 +112,7 @@ export interface OfficeSceneEngineOptions {
   labelsContainer: HTMLElement;
   config: OfficeCompanyConfig;
   statuses: AgentRuntimeStatus[];
+  brainState: BrainConnectionState;
   callbacks: OfficeSceneCallbacks;
 }
 
@@ -161,7 +164,6 @@ export class OfficeSceneEngine {
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
 
-  // Scratch vectors (zero alocação dentro do loop de render)
   private _projV = new THREE.Vector3();
   private _fwd = new THREE.Vector3();
   private _right = new THREE.Vector3();
@@ -188,7 +190,7 @@ export class OfficeSceneEngine {
     this.width = Math.max(1, this.container.clientWidth || window.innerWidth);
     this.height = Math.max(1, this.container.clientHeight || window.innerHeight);
 
-    this.sim = new OfficeSimulation(options.config, options.statuses, {
+    this.sim = new OfficeSimulation(options.config, options.statuses, options.brainState, {
       onLog: (t) => this.callbacks.onLog?.(t),
       onToast: (m) => this.callbacks.onToast?.(m),
       onMeetingChanged: (a) => this.callbacks.onMeetingChanged?.(a),
@@ -272,7 +274,7 @@ export class OfficeSceneEngine {
     this.controls.addEventListener("start", this.handleControlsStart);
     this.controls.update();
 
-    // ── Build Big Screen Canvas ─────────────────────────────────────────
+    // ── Telão ───────────────────────────────────────────────────────────
     this.screenCanvas = document.createElement("canvas");
     this.screenCanvas.width = 1024;
     this.screenCanvas.height = 512;
@@ -281,12 +283,10 @@ export class OfficeSceneEngine {
     this.screenTex.colorSpace = THREE.SRGBColorSpace;
     this.drawBigScreen();
 
-    // ── Build Architecture, Furniture, Clocks, Characters, Overlays ────
     const clockHands = this.buildArchitectureAndFurniture();
     this.clockHandH = clockHands.handH;
     this.clockHandM = clockHands.handM;
 
-    // Selection ring
     this.selectRingMat = new THREE.MeshBasicMaterial({
       color: 0xf5b942,
       side: THREE.DoubleSide,
@@ -302,16 +302,12 @@ export class OfficeSceneEngine {
     this.syncCharacterStatusVisuals();
     this.updateSelectionHighlight();
 
-    // ── Event Listeners & ResizeObserver ────────────────────────────────
     this.bindEvents();
     this.exposeWindowHandles();
 
-    // ── Start Loop ──────────────────────────────────────────────────────
     this.lastFrameMs = performance.now();
     this.scheduleNextFrame();
   }
-
-  // ── Arquitetura, salas de vidro e mobiliário ───────────────────────────
 
   private buildArchitectureAndFurniture(): { handH: THREE.Mesh; handM: THREE.Mesh } {
     const floorTex = makeCanvasTexture(512, 512, (ctx, w, h) => {
@@ -358,7 +354,6 @@ export class OfficeSceneEngine {
     garden.position.y = -0.52;
     this.scene.add(garden);
 
-    // 6 tapetes setoriais (6 salas)
     const addRug = (x: number, z: number, w: number, d: number, color: number) => {
       const m = new THREE.Mesh(
         new THREE.BoxGeometry(w, 0.025, d),
@@ -368,14 +363,13 @@ export class OfficeSceneEngine {
       m.receiveShadow = true;
       this.scene.add(m);
     };
-    addRug(-12.2, -6.5, 11.4, 8.6, 0x2f80ed); // Captação
-    addRug(0, -6.5, 11.6, 8.6, 0xf2994a); // Preparo
-    addRug(12.2, -6.5, 11.4, 8.6, 0xd64545); // Execução
-    addRug(-12.2, 6.5, 11.4, 8.6, 0x7c5cff); // Suporte
-    addRug(0, 6.5, 11.6, 8.6, 0x0e9f7a); // Reunião / Chefia
-    addRug(12.2, 6.5, 11.4, 8.6, 0x33415c); // Controle
+    addRug(-12.2, -6.5, 11.4, 8.6, 0x2f80ed);
+    addRug(0, -6.5, 11.6, 8.6, 0xf2994a);
+    addRug(12.2, -6.5, 11.4, 8.6, 0xd64545);
+    addRug(-12.2, 6.5, 11.4, 8.6, 0x7c5cff);
+    addRug(0, 6.5, 11.6, 8.6, 0x0e9f7a);
+    addRug(12.2, 6.5, 11.4, 8.6, 0x33415c);
 
-    // Corredor central + faixas amarelas
     const corridor = new THREE.Mesh(
       new THREE.PlaneGeometry(36.6, 3.7),
       new THREE.MeshStandardMaterial({ color: 0xc9d3df, roughness: 0.62 })
@@ -393,7 +387,6 @@ export class OfficeSceneEngine {
       this.scene.add(dash);
     }
 
-    // Paredes externas + 9 janelas iluminadas no norte
     const wallMat = new THREE.MeshStandardMaterial({ color: 0xeaf0f7, roughness: 0.85 });
     const trimMat = new THREE.MeshStandardMaterial({ color: 0x1e2c43, roughness: 0.45, metalness: 0.35 });
     const addWall = (x: number, y: number, z: number, w: number, h: number, d: number, mat = wallMat) => {
@@ -421,7 +414,6 @@ export class OfficeSceneEngine {
       addWall(wx, 1.12, -11.2, 3.22, 0.08, 0.14, trimMat);
     }
 
-    // Jardim externo (22 árvores)
     const addTree = (x: number, z: number, s = 1) => {
       const g = new THREE.Group();
       const trunk = new THREE.Mesh(
@@ -448,7 +440,6 @@ export class OfficeSceneEngine {
       addTree(22.5, tz, 1.05);
     }
 
-    // Luminárias de teto
     const lampMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       emissive: 0xfff3d1,
@@ -462,7 +453,6 @@ export class OfficeSceneEngine {
       }
     }
 
-    // Divisórias de vidro das 6 salas (portas em x = -12, 0, 12)
     const glassMat = new THREE.MeshPhysicalMaterial({
       color: 0xaedcff,
       transparent: true,
@@ -529,7 +519,6 @@ export class OfficeSceneEngine {
     addGlassWall(-6.1, 2, -6.1, 11);
     addGlassWall(6.1, 2, 6.1, 11);
 
-    // Placas aéreas de cada setor
     const addRoomSign = (text: string, sub: string, color: string, x: number, y: number, z: number) => {
       const tex = makeCanvasTexture(512, 128, (ctx, w, h) => {
         ctx.fillStyle = "#0e1729";
@@ -540,11 +529,11 @@ export class OfficeSceneEngine {
         ctx.lineWidth = 4;
         ctx.strokeRect(2, 2, w - 4, h - 4);
         ctx.fillStyle = "#f4f7fb";
-        ctx.font = "800 38px system-ui, sans-serif";
-        ctx.fillText(text, 34, 58);
+        ctx.font = "800 36px system-ui, sans-serif";
+        ctx.fillText(text, 34, 56);
         ctx.fillStyle = "#a5b8d4";
-        ctx.font = "600 22px system-ui, sans-serif";
-        ctx.fillText(sub, 34, 98);
+        ctx.font = "600 20px system-ui, sans-serif";
+        ctx.fillText(sub, 34, 96);
       });
       const sign = new THREE.Mesh(
         new THREE.BoxGeometry(3.4, 0.85, 0.08),
@@ -567,7 +556,6 @@ export class OfficeSceneEngine {
     addRoomSign("REUNIÃO / CHEFIA", "Chefe · Telão da Conta · Decisões", "#0e9f7a", 0, 2.95, 2.02);
     addRoomSign("CONTROLE", "Auditor · Risco e Conformidade", "#94a3b8", 12.2, 2.95, 2.02);
 
-    // Telão da sala de reunião
     const screenFrame = new THREE.Mesh(
       new THREE.BoxGeometry(4.5, 2.35, 0.14),
       new THREE.MeshStandardMaterial({ color: 0x0d1422, roughness: 0.3, metalness: 0.5 })
@@ -584,7 +572,6 @@ export class OfficeSceneEngine {
     screenMesh.rotation.y = Math.PI / 2;
     this.scene.add(screenMesh);
 
-    // 3 Quadros brancos
     const addWhiteboard = (x: number, z: number, rotY: number, title: string, lines: string[], accent: string) => {
       const tex = makeCanvasTexture(512, 320, (ctx, w, h) => {
         ctx.fillStyle = "#f9fbfd";
@@ -600,14 +587,7 @@ export class OfficeSceneEngine {
       });
       const board = new THREE.Mesh(
         new THREE.BoxGeometry(2.6, 1.5, 0.08),
-        [
-          trimMat,
-          trimMat,
-          trimMat,
-          trimMat,
-          new THREE.MeshBasicMaterial({ map: tex }),
-          trimMat,
-        ]
+        [trimMat, trimMat, trimMat, trimMat, new THREE.MeshBasicMaterial({ map: tex }), trimMat]
       );
       board.position.set(x, 1.85, z);
       board.rotation.y = rotY;
@@ -638,7 +618,6 @@ export class OfficeSceneEngine {
       "#33415c"
     );
 
-    // Cadeiras + Mesa de Reunião
     const woodMat = new THREE.MeshStandardMaterial({ color: 0xb78452, roughness: 0.55 });
     const legMat = new THREE.MeshStandardMaterial({ color: 0x1d2635, roughness: 0.4, metalness: 0.55 });
 
@@ -658,7 +637,6 @@ export class OfficeSceneEngine {
       this.scene.add(leg);
     }
 
-    // Notebook e canecas na mesa de reunião
     const laptopBase = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.025, 0.3), legMat);
     laptopBase.position.set(0, 0.835, 5.0);
     this.scene.add(laptopBase);
@@ -672,7 +650,6 @@ export class OfficeSceneEngine {
 
     MEETING_SPOTS.forEach((s) => this.addChair(s.x, s.z, s.facing, 0x25354c));
 
-    // Plantas, estantes, sofá, impressora, bebedouro
     const addPlant = (x: number, z: number) => {
       const g = new THREE.Group();
       const pot = new THREE.Mesh(
@@ -731,7 +708,6 @@ export class OfficeSceneEngine {
     addShelf(-17.55, 10.4, 0);
     addShelf(17.55, 3.1, Math.PI / 2);
 
-    // Sofá na Execução
     const sofaMat = new THREE.MeshStandardMaterial({ color: 0x304566, roughness: 0.85 });
     const sofaSeat = new THREE.Mesh(new RoundedBoxGeometry(1.0, 0.42, 2.5, 2, 0.08), sofaMat);
     sofaSeat.position.set(15.9, 0.21, -4.6);
@@ -741,7 +717,6 @@ export class OfficeSceneEngine {
     sofaBack.position.set(16.28, 0.58, -4.6);
     this.scene.add(sofaBack);
 
-    // Impressora
     const printerStand = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.72, 0.7), woodMat);
     printerStand.position.set(-16.9, 0.36, -1.15);
     printerStand.castShadow = true;
@@ -753,7 +728,6 @@ export class OfficeSceneEngine {
     printerBody.position.set(-16.9, 0.88, -1.15);
     this.scene.add(printerBody);
 
-    // Bebedouro
     const cooler = new THREE.Mesh(
       new THREE.BoxGeometry(0.44, 0.92, 0.44),
       new THREE.MeshStandardMaterial({ color: 0xeef3f9, roughness: 0.35 })
@@ -768,7 +742,6 @@ export class OfficeSceneEngine {
     jug.position.set(16.9, 1.13, 1.2);
     this.scene.add(jug);
 
-    // Relógio de parede na parede norte
     const clockFace = new THREE.Mesh(
       new THREE.CylinderGeometry(0.42, 0.42, 0.06, 24),
       new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 })
@@ -844,7 +817,6 @@ export class OfficeSceneEngine {
       g.add(leg);
     }
 
-    // Monitor + tela que reage ao status do agente
     const stand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.24, 0.07), metal);
     stand.position.set(0, 0.9, 0.14);
     g.add(stand);
@@ -855,7 +827,7 @@ export class OfficeSceneEngine {
     const screenMat = new THREE.MeshStandardMaterial({
       color: accentHex,
       emissive: accentHex,
-      emissiveIntensity: 0.45,
+      emissiveIntensity: 0.35,
       roughness: 0.25,
     });
     const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.38), screenMat);
@@ -863,7 +835,6 @@ export class OfficeSceneEngine {
     screen.rotation.y = Math.PI;
     g.add(screen);
 
-    // Teclado, mouse, folha e caneca
     const kb = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.02, 0.16), metal);
     kb.position.set(0, 0.81, -0.15);
     g.add(kb);
@@ -890,8 +861,6 @@ export class OfficeSceneEngine {
     return screenMat;
   }
 
-  // ── 17 personagens articulados + plaquinhas/balões 2D ──────────────────
-
   private buildCharactersAndOverlays(): void {
     this.rigs = [];
     this.clickableGroups = [];
@@ -916,7 +885,6 @@ export class OfficeSceneEngine {
       this.clickableGroups.push(rig.root);
       this.scene.add(rig.root);
 
-      // Placa + balão de fala HTML projetado
       const wrap = document.createElement("div");
       wrap.className = "office-agent-overlay";
       wrap.style.position = "absolute";
@@ -932,18 +900,19 @@ export class OfficeSceneEngine {
 
       const bubble = document.createElement("div");
       bubble.style.display = "none";
-      bubble.style.maxWidth = "220px";
+      bubble.style.maxWidth = "210px";
       bubble.style.background = "#ffffff";
       bubble.style.color = "#0f172a";
       bubble.style.borderRadius = "11px";
       bubble.style.padding = "6px 10px";
-      bubble.style.fontSize = "11.5px";
+      bubble.style.fontSize = "11px";
       bubble.style.lineHeight = "1.32";
       bubble.style.fontWeight = "600";
       bubble.style.boxShadow = "0 8px 20px rgba(0,0,0,0.42)";
       bubble.style.border = "2px solid #0e9f7a";
       bubble.style.textAlign = "center";
       bubble.style.pointerEvents = "none";
+      bubble.style.wordBreak = "break-word";
 
       const tag = document.createElement("button");
       tag.type = "button";
@@ -952,6 +921,7 @@ export class OfficeSceneEngine {
       tag.style.display = "inline-flex";
       tag.style.alignItems = "center";
       tag.style.gap = "6px";
+      tag.style.maxWidth = "172px";
       tag.style.background = "rgba(11, 18, 32, 0.92)";
       tag.style.color = "#f1f5f9";
       tag.style.border = "1px solid rgba(255,255,255,0.22)";
@@ -961,8 +931,8 @@ export class OfficeSceneEngine {
       tag.style.fontWeight = "700";
       tag.style.whiteSpace = "nowrap";
       tag.style.boxShadow = "0 4px 12px rgba(0,0,0,0.35)";
-      tag.title = `${agent.role} (${agent.sector})`;
-      tag.setAttribute("aria-label", `Selecionar ${agent.role}`);
+      tag.title = `${agent.displayName} (${agent.sector})`;
+      tag.setAttribute("aria-label", `Selecionar ${agent.displayName}`);
 
       const dot = document.createElement("span");
       dot.style.width = "7px";
@@ -972,11 +942,13 @@ export class OfficeSceneEngine {
       dot.style.flexShrink = "0";
       dot.style.background = AGENT_STATUS_COLORS[agent.runtimeStatus.status].css;
 
-      const labelText = document.createElement("span");
-      labelText.textContent = agent.shortLabel;
+      const labelSpan = document.createElement("span");
+      labelSpan.style.overflow = "hidden";
+      labelSpan.style.textOverflow = "ellipsis";
+      labelSpan.textContent = agent.shortLabel;
 
       tag.appendChild(dot);
-      tag.appendChild(labelText);
+      tag.appendChild(labelSpan);
       tag.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.selectAgent(agent.idx, false);
@@ -989,7 +961,7 @@ export class OfficeSceneEngine {
       wrap.appendChild(bubble);
       wrap.appendChild(tag);
       this.labelsContainer.appendChild(wrap);
-      this.overlays.push({ wrap, bubble, tag, dot });
+      this.overlays.push({ wrap, bubble, tag, dot, labelSpan });
     });
   }
 
@@ -1005,7 +977,6 @@ export class OfficeSceneEngine {
     const shoeMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55 });
     const hairMat = new THREE.MeshStandardMaterial({ color: agent.def.hair, roughness: 0.8 });
 
-    // Anel discreto de status no chão
     const statusRingMat = new THREE.MeshBasicMaterial({
       color: AGENT_STATUS_COLORS[agent.runtimeStatus.status].hex,
       transparent: true,
@@ -1021,18 +992,15 @@ export class OfficeSceneEngine {
     body.position.y = 0.88;
     root.add(body);
 
-    // Quadril + cinto
     const hips = new THREE.Mesh(new RoundedBoxGeometry(0.36, 0.16, 0.22, 2, 0.04), pantsMat);
     hips.position.y = -0.05;
     body.add(hips);
 
-    // Tronco
     const torso = new THREE.Mesh(new RoundedBoxGeometry(0.4, 0.48, 0.24, 2, 0.06), shirtMat);
     torso.position.y = 0.24;
     torso.castShadow = true;
     body.add(torso);
 
-    // Gravata ou crachá
     if (agent.idx === 0 || agent.idx === 15) {
       const tie = new THREE.Mesh(
         new THREE.BoxGeometry(0.06, 0.28, 0.03),
@@ -1049,7 +1017,6 @@ export class OfficeSceneEngine {
       body.add(badge);
     }
 
-    // Cabeça
     const headGroup = new THREE.Group();
     headGroup.position.y = 0.56;
     body.add(headGroup);
@@ -1063,7 +1030,6 @@ export class OfficeSceneEngine {
     head.castShadow = true;
     headGroup.add(head);
 
-    // Olhos
     const eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
     for (const sx of [-0.065, 0.065]) {
       const eye = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), eyeMat);
@@ -1071,7 +1037,6 @@ export class OfficeSceneEngine {
       headGroup.add(eye);
     }
 
-    // Cabelo conforme estilo
     const style = agent.def.hairStyle;
     if (style !== "bald") {
       const cap = new THREE.Mesh(
@@ -1103,7 +1068,6 @@ export class OfficeSceneEngine {
       }
     }
 
-    // Óculos em parte da equipe
     if (agent.idx % 4 === 2) {
       const frameMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
       for (const sx of [-0.065, 0.065]) {
@@ -1113,7 +1077,6 @@ export class OfficeSceneEngine {
       }
     }
 
-    // Headset em Disputas e Prazos
     if (agent.idx === 9 || agent.idx === 11) {
       const hsMat = new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.4, roughness: 0.4 });
       const band = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.014, 6, 18, Math.PI), hsMat);
@@ -1124,7 +1087,6 @@ export class OfficeSceneEngine {
       headGroup.add(mic);
     }
 
-    // Braços articulados
     const makeArm = (side: -1 | 1): THREE.Group => {
       const pivot = new THREE.Group();
       pivot.position.set(side * 0.26, 0.42, 0);
@@ -1141,7 +1103,6 @@ export class OfficeSceneEngine {
     const armL = makeArm(-1);
     const armR = makeArm(1);
 
-    // Pernas articuladas
     const makeLeg = (side: -1 | 1): THREE.Group => {
       const pivot = new THREE.Group();
       pivot.position.set(side * 0.1, -0.08, 0);
@@ -1158,7 +1119,6 @@ export class OfficeSceneEngine {
     const legL = makeLeg(-1);
     const legR = makeLeg(1);
 
-    // Marca userData recursivamente para raycast fácil
     root.traverse((obj) => {
       obj.userData.agentIdx = agent.idx;
     });
@@ -1177,41 +1137,41 @@ export class OfficeSceneEngine {
     };
   }
 
-  // ── Telão dinâmico da conta ────────────────────────────────────────────
-
   drawBigScreen(): void {
     const ctx = this.screenCtx;
     const w = this.screenCanvas.width;
     const h = this.screenCanvas.height;
     const cfg = this.sim.config;
+    const brainState = this.sim.brainState;
 
     ctx.fillStyle = "#091324";
     ctx.fillRect(0, 0, w, h);
 
-    // Barra superior com cor primária da empresa
     ctx.fillStyle = cfg.accent || "#0e9f7a";
     ctx.fillRect(0, 0, w, 16);
 
-    // Cabeçalho com razão social conforme CNPJ
     ctx.fillStyle = "#f8fafc";
-    ctx.font = "800 40px system-ui, -apple-system, sans-serif";
-    const title = cfg.legalName.length > 36 ? cfg.legalName.slice(0, 35) + "…" : cfg.legalName;
-    ctx.fillText(title, 44, 78);
+    ctx.font = "800 38px system-ui, -apple-system, sans-serif";
+    const displayTitle = cfg.hasRegisteredLegalName
+      ? cfg.legalName
+      : "Cadastre a razão social em Certidões & Habilitação";
+    const title = displayTitle.length > 42 ? displayTitle.slice(0, 41) + "…" : displayTitle;
+    ctx.fillText(title, 44, 76);
 
-    // Subtítulo CNPJ + modo Etapa 1 / Cérebro
-    ctx.fillStyle = cfg.accent2 || "#f5b942";
+    ctx.fillStyle =
+      brainState === "connected"
+        ? "#34d399"
+        : brainState === "no_signal"
+        ? "#fbbf24"
+        : "#94a3b8";
     ctx.font = "700 22px system-ui, -apple-system, sans-serif";
-    const modeLabel = cfg.brainAuthorization.enabled
-      ? "CÉREBRO AUTORIZADO (SIMULAÇÃO ETAPA 1)"
-      : "ETAPA 1 — DEMONSTRAÇÃO VISUAL";
-    const subText = cfg.cnpj ? `CNPJ ${cfg.cnpj}  ·  ${modeLabel}` : modeLabel;
-    ctx.fillText(subText, 44, 118);
+    const stateLabel = BRAIN_STATE_LABELS[brainState].toUpperCase();
+    const subText = cfg.cnpj ? `CNPJ ${cfg.cnpj}  ·  ${stateLabel}` : stateLabel;
+    ctx.fillText(subText.slice(0, 68), 44, 118);
 
-    // Linha divisória
     ctx.fillStyle = "rgba(255,255,255,0.14)";
     ctx.fillRect(44, 138, w - 88, 2);
 
-    // 4 linhas configuráveis do telão
     const lines = cfg.screenLines.slice(0, 4);
     lines.forEach((line, idx) => {
       const y = 198 + idx * 62;
@@ -1226,7 +1186,6 @@ export class OfficeSceneEngine {
       ctx.fillText(trimmed, 82, y);
     });
 
-    // Rodapé com horário / aprovação
     ctx.fillStyle = "rgba(255,255,255,0.08)";
     ctx.fillRect(44, h - 68, w - 88, 44);
     ctx.fillStyle = "#94a3b8";
@@ -1247,14 +1206,15 @@ export class OfficeSceneEngine {
       const palette = AGENT_STATUS_COLORS[st];
 
       rig.statusRingMat.color.setHex(palette.hex);
-      rig.statusRingMat.opacity = st === "blocked" || st === "error" ? 0.95 : st === "offline" ? 0.35 : 0.72;
+      rig.statusRingMat.opacity =
+        st === "blocked" || st === "failed" ? 0.95 : st === "offline" ? 0.35 : 0.72;
 
       if (rig.screenMat) {
-        if (st === "offline") {
+        if (st === "offline" || this.sim.brainState === "disabled") {
           rig.screenMat.color.setHex(0x1e293b);
           rig.screenMat.emissive.setHex(0x0f172a);
-          rig.screenMat.emissiveIntensity = 0.15;
-        } else if (st === "blocked" || st === "error") {
+          rig.screenMat.emissiveIntensity = 0.14;
+        } else if (st === "blocked" || st === "failed") {
           rig.screenMat.color.setHex(0xef4444);
           rig.screenMat.emissive.setHex(0xdc2626);
           rig.screenMat.emissiveIntensity = 0.65;
@@ -1262,20 +1222,36 @@ export class OfficeSceneEngine {
           rig.screenMat.color.setHex(0xf5b942);
           rig.screenMat.emissive.setHex(0xd97706);
           rig.screenMat.emissiveIntensity = 0.45;
-        } else if (st === "done") {
+        } else if (st === "queued") {
+          rig.screenMat.color.setHex(0x60a5fa);
+          rig.screenMat.emissive.setHex(0x2563eb);
+          rig.screenMat.emissiveIntensity = 0.38;
+        } else if (st === "completed") {
           rig.screenMat.color.setHex(0x38bdf8);
           rig.screenMat.emissive.setHex(0x0284c7);
           rig.screenMat.emissiveIntensity = 0.45;
+        } else if (st === "working") {
+          rig.screenMat.color.setHex(agent.def.shirt);
+          rig.screenMat.emissive.setHex(agent.def.shirt);
+          rig.screenMat.emissiveIntensity = 0.55;
         } else {
           rig.screenMat.color.setHex(agent.def.shirt);
           rig.screenMat.emissive.setHex(agent.def.shirt);
-          rig.screenMat.emissiveIntensity = st === "idle" ? 0.18 : 0.48;
+          rig.screenMat.emissiveIntensity = 0.18;
         }
       }
 
       ov.dot.style.background = palette.css;
       ov.bubble.style.borderColor =
-        st === "blocked" || st === "error" ? "#ef4444" : accentColor;
+        st === "blocked" || st === "failed" ? "#ef4444" : accentColor;
+
+      // Se o banco enviou um `agent_name` customizado diferente do padrão, mostra na plaquinha
+      const labelText =
+        agent.displayName !== agent.def.role ? agent.displayName : agent.def.shortLabel;
+      if (ov.labelSpan.textContent !== labelText) {
+        ov.labelSpan.textContent = labelText;
+      }
+      ov.tag.title = `${agent.displayName} (${agent.sector})`;
     });
   }
 
@@ -1290,10 +1266,12 @@ export class OfficeSceneEngine {
     });
   }
 
-  // ── API pública chamada pelo React ─────────────────────────────────────
-
-  syncConfigAndStatuses(config: OfficeCompanyConfig, statuses: AgentRuntimeStatus[]): void {
-    this.sim.syncConfigAndStatuses(config, statuses);
+  syncFromSupabase(
+    config: OfficeCompanyConfig,
+    statuses: AgentRuntimeStatus[],
+    brainState: BrainConnectionState
+  ): void {
+    this.sim.syncFromSupabase(config, statuses, brainState);
     this.drawBigScreen();
     this.syncCharacterStatusVisuals();
   }
@@ -1374,8 +1352,6 @@ export class OfficeSceneEngine {
       t1: targetLook,
     };
   }
-
-  // ── Eventos, Raycast, Teclado e Resize ─────────────────────────────────
 
   private handleControlsStart = (): void => {
     this.camTween = null;
@@ -1500,15 +1476,7 @@ export class OfficeSceneEngine {
       callMeeting: () => this.callMeeting(),
       currentRoom: () => this.currentRoom,
     };
-    (window as any).HORASIS_OFFICE_DEBUG = {
-      snapshot: () => this.sim.snapshot(),
-      step: (sec: number) => this.sim.stepSeconds(sec),
-      callMeeting: () => this.sim.callMeeting(),
-      setSeed: (s: number) => this.sim.setSeed(s),
-    };
   }
-
-  // ── Loop de animação e projeção 2D ─────────────────────────────────────
 
   private scheduleNextFrame(): void {
     if (this.disposed) return;
@@ -1575,14 +1543,12 @@ export class OfficeSceneEngine {
         this.sim.step(dt);
       }
 
-      // Atualiza relógio de parede
       const d = new Date();
       const minAng = -((d.getMinutes() + d.getSeconds() / 60) / 60) * Math.PI * 2;
       const hrAng = -(((d.getHours() % 12) + d.getMinutes() / 60) / 12) * Math.PI * 2;
       this.clockHandM.rotation.z = minAng;
       this.clockHandH.rotation.z = hrAng;
 
-      // Tween suave de câmera
       if (this.camTween) {
         this.camTween.t += dt / this.camTween.dur;
         const u = Math.min(1, this.camTween.t);
@@ -1595,10 +1561,8 @@ export class OfficeSceneEngine {
       this.applyKeyboardCamera(dt);
       this.controls.update();
 
-      // Atualiza poses dos 17 personagens
       this.updateCharacterPoses();
 
-      // Selecionado: anel acompanha agente
       const selAgent = this.sim.agents[this.selectedIdx];
       if (selAgent) {
         this.selectRing.position.set(selAgent.pos.x, 0.04, selAgent.pos.z);
@@ -1609,7 +1573,6 @@ export class OfficeSceneEngine {
       this.renderer.render(this.scene, this.camera);
       this.projectOverlays();
 
-      // Emite status do agente selecionado para a UI a cada ~450ms (UI aplica anti-flicker de 4s)
       if (now - this.lastPanelEmitMs > 450 && selAgent) {
         this.lastPanelEmitMs = now;
         this.callbacks.onSelectedAgentStatusTick?.(
@@ -1625,7 +1588,7 @@ export class OfficeSceneEngine {
 
   private updateCharacterPoses(): void {
     const t = this.sim.simTime;
-    const activeMovement = this.sim.movementEnabled();
+    const connected = this.sim.isBrainConnected();
 
     this.sim.agents.forEach((agent, i) => {
       const rig = this.rigs[i];
@@ -1636,18 +1599,13 @@ export class OfficeSceneEngine {
 
       const sit = agent.sit;
       const walkSwing = agent.mode === "walk" ? Math.sin(agent.walkPhase) * agent.speedFactor : 0;
-      const bounce = agent.mode === "walk" ? Math.abs(Math.sin(agent.walkPhase)) * 0.045 * agent.speedFactor : 0;
+      const bounce =
+        agent.mode === "walk" ? Math.abs(Math.sin(agent.walkPhase)) * 0.045 * agent.speedFactor : 0;
       const st = agent.runtimeStatus.status;
-      const isTyping =
-        sit > 0.8 &&
-        agent.mode === "sit" &&
-        activeMovement &&
-        (st === "working" || st === "waiting");
+      const isTyping = connected && sit > 0.8 && agent.mode === "sit" && st === "working";
 
-      // Altura do corpo sentado vs em pé
       rig.body.position.y = 0.88 - sit * 0.27 + bounce;
 
-      // Pernas (sentado dobra para frente; andando balança)
       if (sit > 0.5) {
         rig.legL.rotation.x = -Math.PI * 0.44 * sit;
         rig.legR.rotation.x = -Math.PI * 0.44 * sit;
@@ -1656,17 +1614,18 @@ export class OfficeSceneEngine {
         rig.legR.rotation.x = -walkSwing * 0.62;
       }
 
-      // Braços (digitando na mesa, gesticulando ao falar ou andando)
       if (isTyping) {
         const typ = Math.sin(t * 9.5 + i * 1.7) * 0.14;
         rig.armL.rotation.x = -0.95 + typ;
         rig.armR.rotation.x = -0.95 - typ;
       } else if (sit > 0.5) {
-        const gest = agent.gesture > 0.05 ? Math.sin(t * 6.5 + i) * 0.25 * agent.gesture : 0;
+        const gest =
+          connected && agent.gesture > 0.05 ? Math.sin(t * 6.5 + i) * 0.25 * agent.gesture : 0;
         rig.armL.rotation.x = -0.45 + gest;
         rig.armR.rotation.x = -0.45 - gest;
       } else if (agent.mode === "stand") {
-        const gest = agent.gesture > 0.05 ? Math.sin(t * 7 + i) * 0.35 * agent.gesture : 0;
+        const gest =
+          connected && agent.gesture > 0.05 ? Math.sin(t * 7 + i) * 0.35 * agent.gesture : 0;
         rig.armL.rotation.x = -0.25 + gest;
         rig.armR.rotation.x = -0.25 - gest;
       } else {
@@ -1674,16 +1633,17 @@ export class OfficeSceneEngine {
         rig.armR.rotation.x = walkSwing * 0.55;
       }
 
-      // Movimento sutil de cabeça
-      if (st === "offline") {
+      if (!connected || st === "offline") {
         rig.headGroup.rotation.y = 0;
-        rig.headGroup.rotation.x = 0.14; // cabeça levemente abaixada quando sem sinal
+        rig.headGroup.rotation.x = st === "offline" ? 0.12 : 0;
       } else {
         rig.headGroup.rotation.x = 0;
         rig.headGroup.rotation.y =
           agent.gesture > 0.05
             ? Math.sin(t * 4.5 + i) * 0.18
-            : Math.sin(t * 0.7 + i * 2.1) * 0.08;
+            : st === "working" || st === "queued" || st === "waiting"
+            ? Math.sin(t * 0.7 + i * 2.1) * 0.07
+            : 0;
       }
     });
   }
@@ -1692,6 +1652,9 @@ export class OfficeSceneEngine {
     const w = this.width;
     const h = this.height;
     const placedBubbles: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const safeXMargin = w <= 640 ? 78 : 96;
+    const safeTopMargin = w <= 640 ? 84 : 74;
+    const safeBottomMargin = 58;
 
     this.sim.agents.forEach((agent, i) => {
       const ov = this.overlays[i];
@@ -1710,23 +1673,29 @@ export class OfficeSceneEngine {
         return;
       }
 
-      const sx = (this._projV.x * 0.5 + 0.5) * w;
-      const sy = (-this._projV.y * 0.5 + 0.5) * h;
+      const rawX = (this._projV.x * 0.5 + 0.5) * w;
+      const rawY = (-this._projV.y * 0.5 + 0.5) * h;
 
-      if (sx < -40 || sx > w + 40 || sy < -40 || sy > h + 40) {
+      // Oculta agentes muito fora da visão da câmera
+      if (rawX < -24 || rawX > w + 24 || rawY < -24 || rawY > h + 24) {
         ov.wrap.style.display = "none";
         return;
       }
 
+      // Clamping nas bordas para impedir corte relevante de rótulos e balões
+      const sx = Math.max(safeXMargin, Math.min(w - safeXMargin, rawX));
+      const sy = Math.max(safeTopMargin, Math.min(h - safeBottomMargin, rawY));
+
       const speaking =
         this.showBubbles &&
+        this.sim.isBrainConnected() &&
         this.sim.simTime < agent.speakUntil &&
         agent.bubbleText.length > 0 &&
         agent.runtimeStatus.status !== "offline";
 
       let canShowBubble = false;
       if (speaking) {
-        const bw = 228;
+        const bw = 216;
         const bh = 58;
         const box = { x1: sx - bw / 2, y1: sy - bh - 26, x2: sx + bw / 2, y2: sy - 18 };
         const overlaps = placedBubbles.some(
@@ -1761,8 +1730,6 @@ export class OfficeSceneEngine {
     });
   }
 
-  // ── Dispose completo (zero vazamento ao sair ou trocar de conta) ───────
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -1794,7 +1761,6 @@ export class OfficeSceneEngine {
     this.controls.removeEventListener("start", this.handleControlsStart);
     this.controls.dispose();
 
-    // Limpa geometrias, materiais e texturas
     this.scene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
@@ -1825,7 +1791,6 @@ export class OfficeSceneEngine {
 
     if (typeof window !== "undefined") {
       delete (window as any).HORASIS_OFFICE;
-      delete (window as any).HORASIS_OFFICE_DEBUG;
     }
   }
 }
